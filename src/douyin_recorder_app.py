@@ -3951,8 +3951,14 @@ class RecorderApp:
 
         log_frame = ttk.LabelFrame(shell, text=t("activity"))
         log_frame.grid(row=4, column=0, sticky="ew", pady=(14, 0))
-        self.activity = ttk.Label(log_frame, text=t("no_activity"), anchor="w")
-        self.activity.pack(fill="x", padx=10, pady=10)
+        activity_row = ttk.Frame(log_frame)
+        activity_row.pack(fill="x", padx=10, pady=10)
+        # Countdown is pinned right so the live "recording is off" note, which
+        # fires every 60 seconds, cannot push it out of view.
+        self.activity_countdown = ttk.Label(activity_row, text="", anchor="e")
+        self.activity_countdown.pack(side="right", padx=(24, 0))
+        self.activity = ttk.Label(activity_row, text=t("no_activity"), anchor="w")
+        self.activity.pack(side="left", fill="x", expand=True)
 
     def _start_tray(self):
         if self.tray_icon:
@@ -4084,7 +4090,9 @@ class RecorderApp:
                     row = self.rows.setdefault(profile_id, {})
                     row.update(event.get("state", {}))
                 state = event.get("state") or {}
-                target_text = state.get("media_next_check") or state.get("next_check") or ""
+                # Only the media engine drives the countdown line; live events
+                # fire every 60s and would otherwise replace it with their own.
+                target_text = state.get("media_next_check") or ""
                 if target_text:
                     try:
                         self._activity_target = datetime.strptime(
@@ -4092,11 +4100,7 @@ class RecorderApp:
                         )
                         self._activity_base = f"{event['time']}  {event['message']}"
                     except ValueError:
-                        self._activity_target = None
-                        self._activity_base = None
-                else:
-                    self._activity_target = None
-                    self._activity_base = None
+                        pass
                 self.activity.config(text=f"{event['time']}  {event['message']}")
                 self.status_label.config(text=event["message"])
                 logging.info("%s: %s", profile_id, event["message"])
@@ -4116,22 +4120,25 @@ class RecorderApp:
         self.root.after(1000, self.check_show_signal)
 
     def tick_countdown(self):
-        """Append a live remaining time to the activity line.
+        """Show the remaining time in the right-hand slot of the activity bar.
 
-        The table keeps the absolute target time; only the one-line activity
-        label gets the countdown, so the grid never redraws every second.
+        The full message already occupies the left side, so this only renders
+        the seconds; the table keeps the absolute target time.
         """
         try:
-            base = getattr(self, "_activity_base", None)
             target = getattr(self, "_activity_target", None)
-            if base and target:
+            if target:
                 remain = int((target - datetime.now()).total_seconds())
                 if remain >= 0:
-                    self.activity.config(
-                        text=f"{base}（{t('countdown_left', seconds=remain)}）"
+                    # Only the remaining time: the full message already sits
+                    # on the left, repeating it here reads like a duplicate.
+                    self.activity_countdown.config(
+                        text=t("countdown_left", seconds=remain)
                     )
                 else:
-                    self.activity.config(text=base)
+                    self.activity_countdown.config(text=t("countdown_due"))
+            else:
+                self.activity_countdown.config(text="")
         except Exception:
             logging.debug("Countdown tick failed", exc_info=True)
         finally:
