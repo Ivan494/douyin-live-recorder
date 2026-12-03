@@ -3643,7 +3643,14 @@ class SettingsDialog(Toplevel):
             updated_settings["media_keep_full_title"] = bool(self.keep_title_var.get())
             updated_settings["media_subdir_by_aweme_id"] = bool(self.subdir_var.get())
             updated_settings["media_save_metadata_json"] = bool(self.save_metadata_var.get())
-            updated_settings["media_fetch_bgm"] = bool(self.fetch_bgm_var.get())
+            # Older callers/fakes may not expose the widget; keep the stored
+            # value instead of failing the whole save.
+            fetch_bgm_var = getattr(self, "fetch_bgm_var", None)
+            updated_settings["media_fetch_bgm"] = (
+                bool(fetch_bgm_var.get())
+                if fetch_bgm_var is not None
+                else bool(updated_settings.get("media_fetch_bgm", True))
+            )
             updated_settings["language"] = language_code
             if updated_settings["start_with_windows"] != is_autostart_enabled():
                 set_autostart_enabled(updated_settings["start_with_windows"])
