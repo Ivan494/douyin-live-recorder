@@ -42,3 +42,33 @@ src/logs/
 
 # Personal deployment provenance
 **/deployed-source.json
+
+# ---------------------------------------------------------------------------
+# Personal data — NEVER commit
+# ---------------------------------------------------------------------------
+# Agent/assistant workspace (scratch notes, logs, draft docs). Contains real
+# account ids, captions and local paths.
+.workbuddy/
+
+# Runtime download output. When the app runs from source, ROOT_DOWNLOAD_DIR
+# resolves to the repo root, so every profile's media lands right here as
+# "<profile name>/". Those folders carry real sec_uids, captions, aweme ids,
+# photos and videos — they must never be published.
+/抖音 */
+**/douyin_media_state.json
+**/douyin_media_state.json.bak
+
+# Backstop: the media trees themselves, if a profile output_dir is ever set
+# to the repo root directly. Nothing at repo root is tracked under these names.
+/videos/
+/images/
+/stories/
+
+# In-flight download temp files
+**/*.part
+**/*.part.*
+
+# Android local build state
+.gradle/
+local.properties
+.cxx/

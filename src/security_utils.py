@@ -28,6 +28,9 @@ _MEDIA_FETCH_SUFFIXES = _SHARE_LINK_SUFFIXES + (
     ".douyincdn.com",
     ".douyinvod.com",
     ".douyinpic.com",
+    # Image-work BGM redirects to vNN-music.douyinstatic.com; without this the
+    # soundtrack download is refused while the pictures succeed.
+    ".douyinstatic.com",
     ".tiktokcdn.com",
     ".ixigua.com",
     ".pstatp.com",
