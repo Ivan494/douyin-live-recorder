@@ -22,6 +22,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import BooleanVar, StringVar, Tk, Toplevel, messagebox, filedialog
+from tkinter import font as tkfont
 from tkinter import ttk
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -377,6 +378,44 @@ def seconds_text(seconds):
 
 def future_text(seconds):
     return (datetime.now() + timedelta(seconds=max(0, int(seconds)))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def next_check_parts(text, now=None):
+    """Split a concrete next-check time into its timestamp and `` Ns`` part."""
+    value = str(text or "").strip()
+    try:
+        target = datetime.strptime(value[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return text, ""
+    remaining = int((target - (now or datetime.now())).total_seconds())
+    return value[:19], f"{max(0, remaining)}s"
+
+
+def compose_next_check(time_text, countdown_text, font, width, padding=8):
+    """Left-align the timestamp and flush the countdown to the cell's right edge."""
+    if not countdown_text:
+        return time_text
+    available = max(0, int(width) - padding)
+    space = max(1, font.measure(" "))
+    gap = available - font.measure(time_text) - font.measure(countdown_text)
+    spaces = max(1, gap // space)
+    return time_text + " " * spaces + countdown_text
+
+
+def next_check_display(profile, row, now=None):
+    """Pick the row's next-check timestamp and its countdown text."""
+    text = row.get("next_check", "")
+    if not profile.get("record_live", True):
+        text = row.get("media_next_check") or text
+    if not profile.get("enabled", True):
+        return text, ""
+    if not (
+        profile.get("record_live", True)
+        or profile.get("auto_download_videos")
+        or profile.get("auto_download_stories")
+    ):
+        return text, ""
+    return next_check_parts(text, now=now)
 
 
 def display_time(value):
@@ -3833,6 +3872,74 @@ class SingleVideoDialog(Toplevel):
             messagebox.showerror(t("open_folder_failed"), str(exc), parent=self)
 
 
+def apply_profile_identity(profile, nickname, short_id):
+    """Rename a generated profile folder to ``平台 昵称 账号`` and return it.
+
+    Returns the updated profile dict on success, or None when nothing was
+    changed. The folder is moved first and the profile is only returned after
+    that succeeds, so callers must not save the profile when this returns None.
+
+    The display name follows the same rule as the folder: only a generated
+    ``<platform> <sec_uid>`` name (or the bare nickname an older backfill
+    wrote) is upgraded. A name the user typed is kept even when the folder is
+    migrated to the readable form.
+    """
+    from douyin_media_downloader import (
+        extract_sec_uid_from_url,
+        is_generated_output_dir_leaf,
+        output_dir_leaf,
+        profile_display_name,
+        replace_output_dir_leaf,
+        safe_folder_name,
+    )
+
+    url = profile.get("original_profile_url") or profile.get("url") or ""
+    sec_uid = extract_sec_uid_from_url(url)
+    if not sec_uid or not nickname:
+        return None
+    output_dir = profile.get("output_dir") or ""
+    old_leaf = output_dir_leaf(output_dir)
+    if not is_generated_output_dir_leaf(old_leaf, sec_uid):
+        # A folder chosen by the user is never renamed.
+        return None
+    new_name = profile_display_name(profile.get("platform"), nickname, short_id)
+    new_leaf = safe_folder_name(new_name)
+    current_name = str(profile.get("name") or "").strip()
+    keep_name = (
+        bool(current_name)
+        and current_name != nickname
+        and not is_generated_output_dir_leaf(current_name, sec_uid)
+    )
+    folder_changed = new_leaf != old_leaf
+    if not folder_changed and keep_name:
+        return None
+    if folder_changed:
+        old_path = Path(expand_portable_path(output_dir))
+        new_path = old_path.parent / new_leaf
+        if new_path.exists():
+            logging.warning("Skipping profile folder rename: %s already exists", new_path)
+            return None
+        if old_path.exists():
+            try:
+                # Atomic on the same volume: files and state.json keep their
+                # bytes and move with the folder.
+                old_path.rename(new_path)
+            except OSError:
+                # A download may hold a file open. Keep the old folder AND the
+                # old config so both stay consistent; retry on the next launch.
+                logging.warning(
+                    "Could not rename profile folder %s (in use?); retrying next launch",
+                    old_path,
+                )
+                return None
+    updated = dict(profile)
+    if not keep_name:
+        updated["name"] = new_name
+    updated["output_dir"] = replace_output_dir_leaf(output_dir, new_leaf)
+    if updated["name"] == profile.get("name") and updated["output_dir"] == profile.get("output_dir"):
+        return None
+    return updated
+
 
 class RecorderApp:
     def __init__(self):
@@ -3849,7 +3956,7 @@ class RecorderApp:
         install_exception_hooks(self.root)
         self.root.title(t("app_title"))
         self.root.geometry("1180x700")
-        self.root.minsize(1040, 600)
+        self.root.minsize(1080, 600)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
 
         self._setup_style()
@@ -3858,9 +3965,6 @@ class RecorderApp:
         self.refresh_profiles()
         self.root.after(300, self.process_events)
         self.root.after(1000, self.check_show_signal)
-        self._activity_base = None
-        self._activity_target = None
-        self.root.after(1000, self.tick_countdown)
         self.root.after(3000, self.start_name_backfill)
         if self.store.settings.get("start_hidden_to_tray", False):
             self.root.after(100, self.hide_to_tray)
@@ -3927,9 +4031,11 @@ class RecorderApp:
             "media_auto": 100,
             # Longest cell: "downloading 12/36 • 8.2 MB / 120 MB" plus retries.
             "media_progress": 300,
-            # Room for the shortened timestamp plus the countdown suffix.
-            "next_check": 200,
+            # Timestamp on the left, countdown flushed right: "2026-12-04 15:30:00   10000s".
+            "next_check": 230,
         }
+        self._next_check_width = widths["next_check"]
+        self._next_check_font = tkfont.Font(root=self.root, family="Segoe UI", size=10)
         table = ttk.Frame(shell)
         table.grid(row=3, column=0, sticky="nsew")
         table.rowconfigure(0, weight=1)
@@ -3953,10 +4059,6 @@ class RecorderApp:
         log_frame.grid(row=4, column=0, sticky="ew", pady=(14, 0))
         activity_row = ttk.Frame(log_frame)
         activity_row.pack(fill="x", padx=10, pady=10)
-        # Countdown is pinned right so the live "recording is off" note, which
-        # fires every 60 seconds, cannot push it out of view.
-        self.activity_countdown = ttk.Label(activity_row, text="", anchor="e")
-        self.activity_countdown.pack(side="right", padx=(24, 0))
         self.activity = ttk.Label(activity_row, text=t("no_activity"), anchor="w")
         self.activity.pack(side="left", fill="x", expand=True)
 
@@ -4057,9 +4159,10 @@ class RecorderApp:
             media_progress = row.get("media_progress") or row.get("media_status")
             if not media_progress:
                 media_progress = t("waiting") if media_modes else "—"
-            next_check = row.get("next_check", "")
-            if not profile.get("record_live", True):
-                next_check = row.get("media_next_check") or next_check
+            next_check, countdown = next_check_display(profile, row)
+            next_check = compose_next_check(
+                next_check, countdown, self._next_check_font, self._next_check_width
+            )
             values = (
                 t("yes") if profile.get("enabled", True) else t("no"),
                 profile_name,
@@ -4089,18 +4192,6 @@ class RecorderApp:
                 if profile_id != "engine":
                     row = self.rows.setdefault(profile_id, {})
                     row.update(event.get("state", {}))
-                state = event.get("state") or {}
-                # Only the media engine drives the countdown line; live events
-                # fire every 60s and would otherwise replace it with their own.
-                target_text = state.get("media_next_check") or ""
-                if target_text:
-                    try:
-                        self._activity_target = datetime.strptime(
-                            str(target_text)[:19], "%Y-%m-%d %H:%M:%S"
-                        )
-                        self._activity_base = f"{event['time']}  {event['message']}"
-                    except ValueError:
-                        pass
                 self.activity.config(text=f"{event['time']}  {event['message']}")
                 self.status_label.config(text=event["message"])
                 logging.info("%s: %s", profile_id, event["message"])
@@ -4119,51 +4210,35 @@ class RecorderApp:
             self.show_window()
         self.root.after(1000, self.check_show_signal)
 
-    def tick_countdown(self):
-        """Show the remaining time in the right-hand slot of the activity bar.
-
-        The full message already occupies the left side, so this only renders
-        the seconds; the table keeps the absolute target time.
-        """
-        try:
-            target = getattr(self, "_activity_target", None)
-            if target:
-                remain = int((target - datetime.now()).total_seconds())
-                if remain >= 0:
-                    # Only the remaining time: the full message already sits
-                    # on the left, repeating it here reads like a duplicate.
-                    self.activity_countdown.config(
-                        text=t("countdown_left", seconds=remain)
-                    )
-                else:
-                    self.activity_countdown.config(text=t("countdown_due"))
-            else:
-                self.activity_countdown.config(text="")
-        except Exception:
-            logging.debug("Countdown tick failed", exc_info=True)
-        finally:
-            self.root.after(1000, self.tick_countdown)
-
     def start_name_backfill(self):
         threading.Thread(target=self.backfill_profile_names, daemon=True).start()
 
     def backfill_profile_names(self):
-        """Replace auto-generated ``抖音 <sec_uid>`` names with the real nickname.
+        """Give each generated profile a readable name and download folder.
 
-        A profile created from a profile link has no anchor name until a live
-        check succeeds, and live checks currently fail for these accounts, so
-        the row keeps showing the sec_uid. The media API knows the nickname, so
-        ask it once per profile and rename only entries that still carry the
-        generated placeholder — a name the user typed is never touched.
+        A profile created from a link starts with ``抖音 <sec_uid>`` as both its
+        display name and its output folder. Query the media API once for the
+        nickname and platform account, then rename the display name and move
+        the folder together::
+
+            抖音 MS4wLjABAAAA...  ->  抖音 简 . 65307974
+
+        Only auto-generated folders are touched; a folder the user picked is
+        never rewritten, and a display name the user typed is kept. The folder
+        move happens before the profile is saved, and any failure leaves both
+        the folder and the config at their old values, so the next launch can
+        retry without losing downloads.
         """
         try:
             import httpx
             from douyin_media_downloader import (
                 extract_sec_uid_from_url,
-                fetch_profile_nickname,
+                fetch_profile_identity,
                 fetch_self_nickname,
+                is_generated_output_dir_leaf,
                 load_mobile_session_cookie_header,
                 load_session_cookie_header,
+                output_dir_leaf,
                 save_session_nickname,
             )
 
@@ -4187,23 +4262,28 @@ class RecorderApp:
                 sec_uid = extract_sec_uid_from_url(url)
                 if not sec_uid:
                     continue
-                name = (profile.get("name") or "").strip()
-                if name and name not in (f"抖音 {sec_uid}", f"Douyin {sec_uid}"):
+                output_dir = profile.get("output_dir") or ""
+                old_leaf = output_dir_leaf(output_dir)
+                if not is_generated_output_dir_leaf(old_leaf, sec_uid):
+                    # A folder chosen by the user is never renamed.
                     continue
                 cookies = profile.get("cookies") or ""
                 # No per-profile cookie is normal: the shared saved login is
-                # used instead, and fetch_profile_nickname falls back to it.
+                # used instead, and the identity lookup falls back to it.
                 try:
                     with httpx.Client(timeout=20, follow_redirects=True, http2=True) as client:
-                        nickname = fetch_profile_nickname(client, {"cookies": cookies}, sec_uid)
+                        nickname, short_id = fetch_profile_identity(
+                            client, {"cookies": cookies}, sec_uid
+                        )
                 except Exception:
                     continue
-                if not nickname or nickname == name:
+                if not nickname:
                     continue
-                updated = dict(profile)
-                updated["name"] = nickname
+                updated = apply_profile_identity(profile, nickname, short_id)
+                if not updated:
+                    continue
                 self.store.upsert_profile(updated)
-                logging.info("Profile renamed to %s", nickname)
+                logging.info("Profile renamed to %s", updated["name"])
                 changed = True
             if changed:
                 self.root.after(0, self.refresh_profiles)

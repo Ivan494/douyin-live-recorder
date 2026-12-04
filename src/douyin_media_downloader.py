@@ -3248,14 +3248,81 @@ def profile_has_active_story(client, profile, sec_user_id):
     return isinstance(user, dict) and user.get("story_tab_empty") is False
 
 
-def fetch_profile_nickname(client, profile, sec_user_id):
-    """Best-effort display name for one profile.
+_PLATFORM_FOLDER_LABELS = {"douyin": "抖音", "youtube": "YouTube"}
 
-    Tries the signed app endpoint first (the one also good for the numeric uid),
-    then the web endpoint. Returns "" when Douyin refuses both so callers can
-    fall back to a shortened id instead of failing the whole operation.
+
+def platform_folder_label(platform):
+    """Stable folder prefix, independent of the UI language."""
+    key = str(platform or "").strip().lower()
+    return _PLATFORM_FOLDER_LABELS.get(key, key or "profile")
+
+
+def profile_display_name(platform, nickname, short_id):
+    """Build ``抖音 简 . 65307974`` from the pieces we know about a profile."""
+    parts = [platform_folder_label(platform)]
+    nickname = str(nickname or "").strip()
+    if nickname:
+        parts.append(nickname)
+    account = str(short_id or "").strip()
+    if account:
+        parts.append(account)
+    return " ".join(parts)
+
+
+def safe_folder_name(name):
+    """Filesystem-safe directory name; keeps interior dots and spaces."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(name or ""))
+    return cleaned.strip(" .") or "download"
+
+
+def output_dir_leaf(output_dir):
+    """Last path component, with either separator and portable tokens intact."""
+    text = str(output_dir or "")
+    index = max(text.rfind("\\"), text.rfind("/"))
+    return text[index + 1:]
+
+
+def replace_output_dir_leaf(output_dir, leaf):
+    """Swap only the last component so ``${DOWNLOAD_ROOT}`` stays portable."""
+    text = str(output_dir or "")
+    index = max(text.rfind("\\"), text.rfind("/"))
+    return (text[:index + 1] if index >= 0 else "") + str(leaf)
+
+
+def is_generated_output_dir_leaf(leaf, sec_user_id):
+    """True only for the automatic ``<platform> <sec_uid>`` label.
+
+    The same label is used for generated display names and folder names.
+    """
+    value = str(leaf or "").strip()
+    return value in (f"抖音 {sec_user_id}", f"Douyin {sec_user_id}", f"YouTube {sec_user_id}")
+
+
+def profile_account_id(user):
+    """Pick a usable platform account from a user object.
+
+    ``short_id`` is often the literal ``"0"`` for accounts that never set a
+    custom id; ``unique_id`` then holds the real Douyin handle.
+    """
+    if not isinstance(user, dict):
+        return ""
+    for key in ("unique_id", "short_id"):
+        value = str(user.get(key) or "").strip()
+        if value and value != "0":
+            return value
+    return ""
+
+
+def fetch_profile_identity(client, profile, sec_user_id):
+    """Return ``(nickname, account_id)`` from the profile lookup.
+
+    Both values live in the same app/web response. The app endpoint is tried
+    first; when it has no nickname the web endpoint still gets a chance, and an
+    account found by the app endpoint survives a web failure. Either value may
+    be empty; callers decide whether that is good enough.
     """
     cookies = _profile_cookie_header(profile)
+    account = ""
     if cookies and _check_mobile_signer():
         try:
             device_id, install_id = _persistent_mobile_device()
@@ -3270,8 +3337,10 @@ def fetch_profile_nickname(client, profile, sec_user_id):
             user = data.get("user") if isinstance(data, dict) and data.get("status_code") == 0 else None
             if isinstance(user, dict) and user.get("sec_uid") in (None, "", sec_user_id):
                 value = user.get("nickname")
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
+                nickname = value.strip() if isinstance(value, str) else ""
+                account = profile_account_id(user)
+                if nickname:
+                    return nickname, account
         except (InterruptedError, LoginRequiredError):
             raise
         except Exception:
@@ -3283,13 +3352,13 @@ def fetch_profile_nickname(client, profile, sec_user_id):
         user = data.get("user") if isinstance(data, dict) else None
         if isinstance(user, dict) and user.get("sec_uid") in (None, "", sec_user_id):
             value = user.get("nickname")
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+            nickname = value.strip() if isinstance(value, str) else ""
+            return nickname, profile_account_id(user) or account
     except (InterruptedError, LoginRequiredError):
         raise
     except Exception:
         pass
-    return ""
+    return "", account
 
 
 _DOUYIN_SHARE_HOSTS = frozenset({
