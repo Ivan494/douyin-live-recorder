@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -425,6 +426,63 @@ class ReliabilityTest(unittest.TestCase):
             creationflags=getattr(app.subprocess, "CREATE_NO_WINDOW", 0),
         )
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_next_check_countdown_appends_remaining_seconds(self):
+        now = datetime(2026, 12, 4, 15, 29, 0)
+        self.assertEqual(
+            ("2026-12-04 15:30:00", "60s"),
+            app.next_check_parts("2026-12-04 15:30:00", now=now),
+        )
+
+    def test_next_check_countdown_clamps_expired_targets_to_zero(self):
+        now = datetime(2026, 12, 4, 15, 31, 0)
+        self.assertEqual(
+            ("2026-12-04 15:30:00", "0s"),
+            app.next_check_parts("2026-12-04 15:30:00", now=now),
+        )
+
+    def test_next_check_countdown_keeps_status_labels(self):
+        for label in ("Now", "Soon", "Recording", ""):
+            self.assertEqual((label, ""), app.next_check_parts(label))
+
+    def test_next_check_display_follows_media_time_when_live_is_off(self):
+        now = datetime(2026, 12, 4, 15, 29, 0)
+        profile = {
+            "enabled": True,
+            "record_live": False,
+            "auto_download_videos": True,
+        }
+        row = {"next_check": "Now", "media_next_check": "2026-12-04 15:30:00"}
+        self.assertEqual(
+            ("2026-12-04 15:30:00", "60s"),
+            app.next_check_display(profile, row, now=now),
+        )
+
+    def test_next_check_display_skips_disabled_and_idle_rows(self):
+        row = {"media_next_check": "2026-12-04 15:30:00"}
+        disabled = {
+            "enabled": False,
+            "record_live": False,
+            "auto_download_videos": True,
+        }
+        idle = {"enabled": True, "record_live": False}
+        self.assertEqual(("2026-12-04 15:30:00", ""), app.next_check_display(disabled, row))
+        self.assertEqual(("2026-12-04 15:30:00", ""), app.next_check_display(idle, row))
+
+    def test_compose_next_check_flushes_countdown_to_the_right(self):
+        class FakeFont:
+            def measure(self, text):
+                return len(text) * 7
+
+        timestamp = "2026-12-04 15:30:00"
+        cell = app.compose_next_check(timestamp, "60s", FakeFont(), 230)
+        self.assertTrue(cell.startswith(timestamp + " "))
+        self.assertTrue(cell.endswith(" 60s"))
+        self.assertLessEqual(FakeFont().measure(cell), 230 - 8)
+        self.assertEqual(9, len(cell) - len(timestamp + "60s"))
+
+    def test_compose_next_check_leaves_time_alone_without_countdown(self):
+        self.assertEqual("Now", app.compose_next_check("Now", "", None, 230))
 
     def _check_main_table_layout(self):
         with patch.object(app.RecorderStore, "save"), patch.object(
