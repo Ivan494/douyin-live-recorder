@@ -28,6 +28,7 @@ def settings_dialog(store, ffmpeg, ytdlp):
         keep_title_var=field(True),
         subdir_var=field(False),
         save_metadata_var=field(False),
+        fetch_bgm_var=field(True),
         language_codes={"简体中文": "zh-CN"},
         language_var=field("简体中文"),
         destroy=Mock(),

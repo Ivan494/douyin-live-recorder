@@ -890,6 +890,61 @@ class MediaDownloaderTest(unittest.TestCase):
         self.assertEqual(2, len(saved))
         self.assertEqual(["image-note"], state["downloaded_video_ids"])
 
+    def test_image_work_saves_bgm_sidecar_when_requested(self):
+        aweme = {
+            "aweme_id": "bgm-note",
+            "desc": "BGM sidecar",
+            "create_time": 1700000000,
+            "images": [{"url_list": ["https://example.test/one.jpg"]}],
+            "music": {"play_url": {"url_list": ["https://example.test/bgm.mp3"]}},
+        }
+
+        def fake_download(_client, url, output_path, progress_callback=None,
+                          progress_details=None, extra_headers=None):
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(b"payload")
+
+        with tempfile.TemporaryDirectory() as temporary_directory, patch.object(
+            media, "download_bytes", side_effect=fake_download
+        ):
+            media.download_aweme_items(
+                object(), {}, [aweme], temporary_directory, {}, "video", fetch_bgm=True
+            )
+            names = sorted(
+                path.name for path in Path(temporary_directory).rglob("*") if path.is_file()
+            )
+
+        self.assertTrue(
+            any(name.endswith("_bgm.mp3") for name in names),
+            f"expected a _bgm.mp3 sidecar, got {names}",
+        )
+
+    def test_image_work_skips_bgm_by_default(self):
+        aweme = {
+            "aweme_id": "bgm-off",
+            "desc": "No BGM requested",
+            "create_time": 1700000000,
+            "images": [{"url_list": ["https://example.test/one.jpg"]}],
+            "music": {"play_url": {"url_list": ["https://example.test/bgm.mp3"]}},
+        }
+
+        def fake_download(_client, url, output_path, progress_callback=None,
+                          progress_details=None, extra_headers=None):
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(b"payload")
+
+        with tempfile.TemporaryDirectory() as temporary_directory, patch.object(
+            media, "download_bytes", side_effect=fake_download
+        ):
+            media.download_aweme_items(
+                object(), {}, [aweme], temporary_directory, {}, "video"
+            )
+            names = sorted(
+                path.name for path in Path(temporary_directory).rglob("*") if path.is_file()
+            )
+
+        self.assertFalse(any(name.endswith("_bgm.mp3") for name in names), names)
+
     def test_metadata_json_is_opt_in(self):
         """OPT-META: the <file>.json sidecar is written only when asked for."""
         aweme = {

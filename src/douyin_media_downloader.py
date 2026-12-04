@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from streamget.platforms.douyin.live_stream import DouyinLiveStream
 
 from douyin_abogus import ABogus, BrowserFingerprintGenerator
 from security_utils import (
@@ -38,6 +37,7 @@ from security_utils import (
 
 
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+DouyinLiveStream = None
 PACK_ROOT = APP_DIR.parent.parent
 ROOT_DOWNLOAD_DIR = APP_DIR.parent
 TOOLS_DIR = PACK_ROOT / "youtube-dl"
@@ -1503,6 +1503,50 @@ def dpapi_unprotect(data):
         del input_buffer
 
 
+def save_session_nickname(nickname):
+    """Remember the login account's display name in the active session file.
+
+    Stored next to the encrypted cookie so the status line can name the account
+    without another network round trip on every refresh.
+    """
+    value = str(nickname or "").strip()
+    if not value:
+        return
+    for path in (MOBILE_SESSION_FILE, SESSION_FILE):
+        data = load_json(path, {})
+        if isinstance(data, dict) and data.get("encrypted_cookie_header"):
+            data["nickname"] = value
+            save_json(path, data)
+            return
+
+
+def fetch_self_nickname(client, cookie_header):
+    """Display name of the account behind ``cookie_header``, or "".
+
+    This is the viewer's own account, which is a different thing from the
+    author nickname: people usually watch one account while logged in as
+    another.
+    """
+    cookies = (cookie_header or "").strip()
+    if not cookies or not _check_mobile_signer():
+        return ""
+    try:
+        device_id, install_id = _persistent_mobile_device()
+        response = _mobile_signed_request(
+            client, "GET", "/aweme/v1/user/profile/self/", {},
+            cookies, device_id, install_id, full_sign=True,
+        )
+        response.raise_for_status()
+        data = response.json()
+        user = data.get("user") if isinstance(data, dict) else None
+        value = user.get("nickname") if isinstance(user, dict) else None
+        return str(value).strip() if value else ""
+    except InterruptedError:
+        raise
+    except Exception:
+        return ""
+
+
 def save_session_cookie_header(cookie_header, source=DEFAULT_CHROME_CDP):
     encrypted = dpapi_protect(cookie_header.encode("utf-8"))
     save_json(
@@ -2813,6 +2857,7 @@ def saved_session_info():
         "cookie_count": len(names),
         "imported_at": session.get("imported_at", "") if isinstance(session, dict) else "",
         "source": session.get("source", "") if isinstance(session, dict) else "",
+        "nickname": session.get("nickname", "") if isinstance(session, dict) else "",
         "app_capable": bool(logged_in and device_id and install_id),
     }
 
@@ -3203,6 +3248,119 @@ def profile_has_active_story(client, profile, sec_user_id):
     return isinstance(user, dict) and user.get("story_tab_empty") is False
 
 
+_PLATFORM_FOLDER_LABELS = {"douyin": "抖音", "youtube": "YouTube"}
+
+
+def platform_folder_label(platform):
+    """Stable folder prefix, independent of the UI language."""
+    key = str(platform or "").strip().lower()
+    return _PLATFORM_FOLDER_LABELS.get(key, key or "profile")
+
+
+def profile_display_name(platform, nickname, short_id):
+    """Build ``抖音 简 . 65307974`` from the pieces we know about a profile."""
+    parts = [platform_folder_label(platform)]
+    nickname = str(nickname or "").strip()
+    if nickname:
+        parts.append(nickname)
+    account = str(short_id or "").strip()
+    if account:
+        parts.append(account)
+    return " ".join(parts)
+
+
+def safe_folder_name(name):
+    """Filesystem-safe directory name; keeps interior dots and spaces."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(name or ""))
+    return cleaned.strip(" .") or "download"
+
+
+def output_dir_leaf(output_dir):
+    """Last path component, with either separator and portable tokens intact."""
+    text = str(output_dir or "")
+    index = max(text.rfind("\\"), text.rfind("/"))
+    return text[index + 1:]
+
+
+def replace_output_dir_leaf(output_dir, leaf):
+    """Swap only the last component so ``${DOWNLOAD_ROOT}`` stays portable."""
+    text = str(output_dir or "")
+    index = max(text.rfind("\\"), text.rfind("/"))
+    return (text[:index + 1] if index >= 0 else "") + str(leaf)
+
+
+def is_generated_output_dir_leaf(leaf, sec_user_id):
+    """True only for the automatic ``<platform> <sec_uid>`` label.
+
+    The same label is used for generated display names and folder names.
+    """
+    value = str(leaf or "").strip()
+    return value in (f"抖音 {sec_user_id}", f"Douyin {sec_user_id}", f"YouTube {sec_user_id}")
+
+
+def profile_account_id(user):
+    """Pick a usable platform account from a user object.
+
+    ``short_id`` is often the literal ``"0"`` for accounts that never set a
+    custom id; ``unique_id`` then holds the real Douyin handle.
+    """
+    if not isinstance(user, dict):
+        return ""
+    for key in ("unique_id", "short_id"):
+        value = str(user.get(key) or "").strip()
+        if value and value != "0":
+            return value
+    return ""
+
+
+def fetch_profile_identity(client, profile, sec_user_id):
+    """Return ``(nickname, account_id)`` from the profile lookup.
+
+    Both values live in the same app/web response. The app endpoint is tried
+    first; when it has no nickname the web endpoint still gets a chance, and an
+    account found by the app endpoint survives a web failure. Either value may
+    be empty; callers decide whether that is good enough.
+    """
+    cookies = _profile_cookie_header(profile)
+    account = ""
+    if cookies and _check_mobile_signer():
+        try:
+            device_id, install_id = _persistent_mobile_device()
+            response = _mobile_signed_request(
+                client, "GET", "/aweme/v1/user/profile/other/",
+                {"sec_user_id": sec_user_id},
+                cookies, device_id, install_id, full_sign=True,
+            )
+            response.raise_for_status()
+            data = response.json()
+            _raise_mobile_login_required(data)
+            user = data.get("user") if isinstance(data, dict) and data.get("status_code") == 0 else None
+            if isinstance(user, dict) and user.get("sec_uid") in (None, "", sec_user_id):
+                value = user.get("nickname")
+                nickname = value.strip() if isinstance(value, str) else ""
+                account = profile_account_id(user)
+                if nickname:
+                    return nickname, account
+        except (InterruptedError, LoginRequiredError):
+            raise
+        except Exception:
+            pass
+    try:
+        data = request_json(
+            client, profile, "/aweme/v1/web/user/profile/other/", sec_user_id, 0, 1, path_kind="post"
+        )
+        user = data.get("user") if isinstance(data, dict) else None
+        if isinstance(user, dict) and user.get("sec_uid") in (None, "", sec_user_id):
+            value = user.get("nickname")
+            nickname = value.strip() if isinstance(value, str) else ""
+            return nickname, profile_account_id(user) or account
+    except (InterruptedError, LoginRequiredError):
+        raise
+    except Exception:
+        pass
+    return "", account
+
+
 _DOUYIN_SHARE_HOSTS = frozenset({
     "douyin.com", "www.douyin.com", "live.douyin.com", "v.douyin.com",
     "iesdouyin.com", "www.iesdouyin.com",
@@ -3242,6 +3400,10 @@ async def resolve_profile_identity(profile):
     nickname = profile.get("name") or ""
     live_url = profile.get("fallback_live_url") or profile.get("url") or ""
     if not sec_uid and live_url and "live.douyin.com/" in live_url:
+        global DouyinLiveStream
+        if DouyinLiveStream is None:
+            from streamget.platforms.douyin.live_stream import DouyinLiveStream
+
         # Never attach the logged-in session to room-enter probes. Douyin treats
         # authenticated /webcast/room/web/enter/ as concurrent live viewing and
         # kicks the user's real browser session from other rooms.
@@ -3306,6 +3468,32 @@ def _video_urls_from_video(video):
 def collect_video_urls(aweme):
     video = aweme.get("video") if isinstance(aweme, dict) else {}
     return _video_urls_from_video(video)
+
+
+def _music_track_urls(aweme):
+    """BGM candidates for one item, most specific field first.
+
+    Image works keep the soundtrack in ``music.play_url``; their top-level
+    ``video`` carries nothing but that same mp3. Both are tried because either
+    field can be empty depending on which API answered.
+    """
+    if not isinstance(aweme, dict):
+        return []
+    candidates = []
+    music = aweme.get("music")
+    if isinstance(music, dict):
+        candidates.extend(iter_url_list(music.get("play_url")))
+    video = aweme.get("video")
+    if isinstance(video, dict):
+        candidates.extend(iter_url_list(video.get("play_addr")))
+    seen = set()
+    result = []
+    for url in candidates:
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        result.append(url)
+    return result
 
 
 def collect_image_entries(aweme):
@@ -4243,6 +4431,35 @@ def _save_media_metadata(path, data):
     save_json(path, data)
 
 
+def _download_music_track(client, aweme, target_dir, subdir_by_aweme_id, keep_full_title,
+                          extra_headers=None):
+    """Save an image work's soundtrack next to it as ``<stem>_bgm.mp3``.
+
+    The clip of an image work carries a silent audio track, so playing the jpg
+    or the 动图 alone is quiet — the sound the app plays is this separate BGM.
+    It is only a sidecar: failures are swallowed so a missing BGM never marks
+    the post itself as broken. Returns the path, or None.
+    """
+    try:
+        path = media_item_path(
+            target_dir, aweme, suffix="_bgm.mp3",
+            subdir_by_aweme_id=subdir_by_aweme_id, keep_full_title=keep_full_title,
+        )
+    except (OSError, ValueError):
+        return None
+    if _has_valid_media_file(path):
+        return path
+    for url in _music_track_urls(aweme):
+        try:
+            download_bytes(client, url, path, extra_headers=extra_headers)
+            return path
+        except InterruptedError:
+            raise
+        except Exception:
+            continue
+    return None
+
+
 def download_aweme_items(
     client,
     profile,
@@ -4254,6 +4471,7 @@ def download_aweme_items(
     subdir_by_aweme_id=False,
     keep_full_title=True,
     save_metadata_json=False,
+    fetch_bgm=False,
 ):
     result = MediaResult(checked=len(items))
     # Restricted posts and stories need the same login used for their metadata.
@@ -4296,6 +4514,19 @@ def download_aweme_items(
         existing_media = _already_saved_media_file(
             output_path, image_urls, target_dir, aweme, subdir_by_aweme_id, keep_full_title
         )
+        if fetch_bgm and (image_urls or image_motion_urls):
+            # Kept outside the skip branch: a post downloaded before this
+            # option existed still gets its soundtrack on the next pass.
+            try:
+                _download_music_track(
+                    client, aweme, target_dir,
+                    subdir_by_aweme_id, keep_full_title,
+                    extra_headers=download_kwargs.get("extra_headers"),
+                )
+            except InterruptedError:
+                raise
+            except Exception:
+                pass
         if existing_media is not None:
             result.skipped += 1
             if aweme_id:
@@ -5210,10 +5441,11 @@ def result_to_dict(result):
 
 
 def download_profile(profile, settings=None, *, videos=True, stories=False, limit=0,
-                     progress_callback=None, cancel_event=None):
+                     progress_callback=None, cancel_event=None, fetch_bgm=None):
     with cancellation_scope(cancel_event):
         return _download_profile(profile, settings, videos=videos, stories=stories,
-                                 limit=limit, progress_callback=progress_callback)
+                                 limit=limit, progress_callback=progress_callback,
+                                 fetch_bgm=fetch_bgm)
 
 
 def _download_profile(
@@ -5224,11 +5456,14 @@ def _download_profile(
     stories=False,
     limit=0,
     progress_callback=None,
+    fetch_bgm=None,
 ):
     # Posted works use the app login (signed mobile post API) when a session
     # exists. Without login, public works still go through anonymous HTTP/browser.
     # Live-room probes stay cookieless and are not part of this path.
     profile = dict(profile)
+    if fetch_bgm is None:
+        fetch_bgm = bool((settings or {}).get("media_fetch_bgm", True))
     settings = settings or {}
     # FIX-PATHLEN: how media files are laid out on disk.
     #  * media_keep_full_title keeps the caption intact and lets Windows'
@@ -5416,6 +5651,7 @@ def _download_profile(
                     subdir_by_aweme_id=subdir_by_aweme_id,
                     keep_full_title=keep_full_title,
                     save_metadata_json=save_metadata_json,
+                    fetch_bgm=fetch_bgm,
                 )
                 result.status = "ok"
             except CaptchaDetectedError as exc:
@@ -5451,6 +5687,7 @@ def _download_profile(
                     subdir_by_aweme_id=subdir_by_aweme_id,
                     keep_full_title=keep_full_title,
                     save_metadata_json=save_metadata_json,
+                    fetch_bgm=fetch_bgm,
                 )
                 if not getattr(story_fetch, "complete", True):
                     result.status = "partial"
