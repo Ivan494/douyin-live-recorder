@@ -341,23 +341,49 @@ def _is_mobile_post_story(aweme):
 class MobileStoryFeedResult(tuple):
     """Two-value compatibility plus mobile scan/capability metadata."""
 
-    def __new__(cls, items, source, *, complete, attempted=True, unavailable_reason="", scan_reason=""):
+    def __new__(
+        cls,
+        items,
+        source,
+        *,
+        complete,
+        attempted=True,
+        unavailable_reason="",
+        scan_reason="",
+        resolved_user_id="",
+        empty_response=False,
+    ):
         result = super().__new__(cls, (items, source))
         result.complete = complete
         result.attempted = attempted
         result.unavailable_reason = unavailable_reason
         result.scan_reason = scan_reason
+        result.resolved_user_id = resolved_user_id
+        result.empty_response = empty_response
         return result
 
 
 class StoryFetchResult(tuple):
     """Three-value compatibility plus explicit overall scan completeness."""
 
-    def __new__(cls, items, source, supported, *, complete, unavailable_reason="", scan_reason=""):
+    def __new__(
+        cls,
+        items,
+        source,
+        supported,
+        *,
+        complete,
+        unavailable_reason="",
+        scan_reason="",
+        resolved_user_id="",
+        identity_missing=False,
+    ):
         result = super().__new__(cls, (items, source, supported))
         result.complete = complete
         result.unavailable_reason = unavailable_reason
         result.scan_reason = scan_reason
+        result.resolved_user_id = resolved_user_id
+        result.identity_missing = identity_missing
         return result
 
 
@@ -446,7 +472,12 @@ def fetch_stories_via_mobile_post_api(client, sec_user_id, cookie_header="", *, 
             )
             if not response.content:
                 if pages_fetched == 0:
-                    return MobileStoryFeedResult(None, "mobile_post_api: empty response body", complete=False)
+                    return MobileStoryFeedResult(
+                        None,
+                        "mobile_post_api: empty response body",
+                        complete=False,
+                        empty_response=True,
+                    )
                 partial_message = "empty response body"
                 break
             data = response.json()
@@ -1216,6 +1247,7 @@ def fetch_stories_via_mobile_story_feed(client, sec_user_id, user_id="", cookie_
                         and "complete" in history_results
                         and all(result in ("complete", "unavailable") for result in history_results))
 
+    resolved_uid = numeric_uid if numeric_uid.isdigit() else ""
     author_source = f"{MOBILE_API_HOST}{STORY_PROFILE_LIST_PATH} + {STORY_FEED_PATH}"
     author_complete = len(profile_variants) == 1 and completed_author_variants == 1 and history_complete
     if author_complete:
@@ -1223,8 +1255,18 @@ def fetch_stories_via_mobile_story_feed(client, sec_user_id, user_id="", cookie_
             for key in ("profile_scan_key", "active_story_ids", "profile_archive_complete", "author_scans"):
                 continuation.pop(key, None)
         if collected:
-            return MobileStoryFeedResult(collected, f"{author_source} (author endpoints complete)", complete=True)
-        return MobileStoryFeedResult([], f"{author_source} (author endpoints complete): empty pack", complete=True)
+            return MobileStoryFeedResult(
+                collected,
+                f"{author_source} (author endpoints complete)",
+                complete=True,
+                resolved_user_id=resolved_uid,
+            )
+        return MobileStoryFeedResult(
+            [],
+            f"{author_source} (author endpoints complete): empty pack",
+            complete=True,
+            resolved_user_id=resolved_uid,
+        )
 
     partial_source = f"{author_source} (partial author results: {'; '.join(author_errors) or 'numeric user_id unavailable'})"
     scan_reason = _story_scan_reason(author_reasons if profile_variants else ["identity"])
@@ -1262,11 +1304,21 @@ def fetch_stories_via_mobile_story_feed(client, sec_user_id, user_id="", cookie_
         count_before = len(collected)
         append_items(_story_items_from_feed_payload(data), tray=True)
         if len(collected) > count_before:
-            return MobileStoryFeedResult(collected, f"{MOBILE_API_HOST}{path}; {partial_source}", complete=False,
-                                         scan_reason=scan_reason)
+            return MobileStoryFeedResult(
+                collected,
+                f"{MOBILE_API_HOST}{path}; {partial_source}",
+                complete=False,
+                scan_reason=scan_reason,
+                resolved_user_id=resolved_uid,
+            )
         last_message = f"{MOBILE_API_HOST}{path}: empty pack"
-    return MobileStoryFeedResult(collected or None, f"{partial_source}; {last_message}", complete=False,
-                                 scan_reason=scan_reason)
+    return MobileStoryFeedResult(
+        collected or None,
+        f"{partial_source}; {last_message}",
+        complete=False,
+        scan_reason=scan_reason,
+        resolved_user_id=resolved_uid,
+    )
 
 
 def fetch_stories_via_mobile_life_feed(client, sec_user_id, user_id="", cookie_header=""):
@@ -2145,6 +2197,18 @@ def _reset_media_fetch_browser_inner(port):
 
 _BROWSER_RESOLVED_UIDS: dict[str, str] = {}
 
+
+def _author_uid_from_items(sec_user_id, items):
+    for item in items or ():
+        author = item.get("author") if isinstance(item, dict) else None
+        if not isinstance(author, dict):
+            continue
+        uid = str(author.get("uid") or "").strip()
+        author_sec = str(author.get("sec_uid") or "").strip()
+        if uid.isdigit() and author_sec in ("", sec_user_id):
+            return uid
+    return ""
+
 # Auth cookies that are genuinely HttpOnly on Douyin.
 _CDP_HTTPONLY_COOKIES = frozenset({
     "sessionid",
@@ -2830,8 +2894,8 @@ def _fetch_posts_from_browser(profile, sec_user_id, limit, progress_callback, cd
                 logging.info("Scroll pagination capped at 50 pages (%d items) for %s.", len(items), profile.get("name"))
                 break
             if limit and len(items) >= limit:
-                _record_media_browser_success(cdp_url)
-                return items[:limit]
+                items = items[:limit]
+                break
             has_more = bool(int(data.get("has_more") or 0)) if isinstance(data, dict) else False
             next_cursor = int(data.get("max_cursor") or 0) if isinstance(data, dict) else 0
             if not has_more:
@@ -2882,15 +2946,9 @@ def _fetch_posts_from_browser(profile, sec_user_id, limit, progress_callback, cd
     if items:
         _record_media_browser_success(cdp_url)
         if sec_user_id not in _BROWSER_RESOLVED_UIDS:
-            for item in items:
-                author = item.get("author") if isinstance(item, dict) else None
-                if not isinstance(author, dict):
-                    continue
-                author_uid = str(author.get("uid") or "").strip()
-                author_sec = str(author.get("sec_uid") or "").strip()
-                if author_uid.isdigit() and author_sec in ("", sec_user_id):
-                    _BROWSER_RESOLVED_UIDS[sec_user_id] = author_uid
-                    break
+            author_uid = _author_uid_from_items(sec_user_id, items)
+            if author_uid:
+                _BROWSER_RESOLVED_UIDS[sec_user_id] = author_uid
 
     # OPT-3: Clear the page so the next profile starts from a neutral state.
     # This reduces cross-profile fingerprinting and stale-captcha carry-over.
@@ -2902,67 +2960,6 @@ def _fetch_posts_from_browser(profile, sec_user_id, limit, progress_callback, cd
         pass
 
     return items
-
-
-def resolve_numeric_user_id_via_browser(profile, sec_user_id, cdp_url=None):
-    """Resolve numeric uid by loading the profile page in the on-demand Edge browser."""
-    cached = str(_BROWSER_RESOLVED_UIDS.get(sec_user_id) or "").strip()
-    if cached.isdigit():
-        return cached
-    with media_fetch_browser(cdp_url) as browser_url:
-        return _resolve_numeric_user_id_from_browser(profile, sec_user_id, browser_url)
-
-
-def _resolve_numeric_user_id_from_browser(profile, sec_user_id, cdp_url):
-    page = _cdp_pick_page(cdp_url, prefer_douyin=False)
-    if not page:
-        try:
-            with httpx.Client(trust_env=False) as client:
-                client.put(cdp_url.rstrip("/") + "/json/new?about:blank", timeout=5)
-        except InterruptedError:
-            raise
-        except Exception:
-            pass
-        _cancel_wait(0.4)
-        page = _cdp_pick_page(cdp_url, prefer_douyin=False)
-    if not page:
-        return ""
-    captured_meta = {}
-    profile_url = f"https://www.douyin.com/user/{sec_user_id}"
-    with CdpSession(page["webSocketDebuggerUrl"], timeout=35) as session:
-        session.call("Network.enable", {"maxResourceBufferSize": 20 * 1024 * 1024})
-        session.call("Page.enable", {})
-        cookie_header = (profile.get("cookies") or "").strip() or _mobile_cookie_header()
-        if cookie_header:
-            _cdp_apply_session_cookies(session, cookie_header)
-        session.call("Page.navigate", {"url": profile_url}, timeout=30)
-        payloads = _cdp_collect_post_payloads(
-            session, sec_user_id, timeout=14, captured_meta=captured_meta
-        )
-        uid = str(captured_meta.get("user_id") or "").strip()
-        if not uid.isdigit():
-            for payload in payloads:
-                for item in normalize_items(payload):
-                    author = item.get("author") if isinstance(item, dict) else None
-                    if not isinstance(author, dict):
-                        continue
-                    candidate = str(author.get("uid") or "").strip()
-                    author_sec = str(author.get("sec_uid") or "").strip()
-                    if candidate.isdigit() and author_sec in ("", sec_user_id):
-                        uid = candidate
-                        break
-                if uid.isdigit():
-                    break
-        try:
-            session.call("Page.navigate", {"url": "about:blank"}, timeout=5)
-        except InterruptedError:
-            raise
-        except Exception:
-            pass
-    if uid.isdigit():
-        _BROWSER_RESOLVED_UIDS[sec_user_id] = uid
-        return uid
-    return ""
 
 
 def import_chrome_session(cdp_url=DEFAULT_CHROME_CDP):
@@ -5150,6 +5147,26 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None, 
     def source_with_partial(source):
         return f"{source}; {partial_source}" if partial_source else source
 
+    def resolve_browser_post_fallback(*, allow_browser):
+        nonlocal fetched_posts
+        if fetched_posts is None and allow_browser and "identity" not in scan_reasons:
+            try:
+                posts = fetch_posts_via_browser(profile, sec_user_id, limit=20)
+                if isinstance(posts, list):
+                    fetched_posts = posts
+            except (CaptchaDetectedError, LoginRequiredError, InterruptedError):
+                raise
+            except Exception as exc:
+                logging.debug("Browser post-feed fallback for stories failed: %s", exc)
+        if fetched_posts is None:
+            return None
+        return _filter_story_items(
+            [it for it in fetched_posts if isinstance(it, dict) and _is_mobile_post_story(it)],
+            sec_user_id,
+            require_story_marker=True,
+            require_author_match=True,
+        )
+
     def result(items, source, is_supported, *, complete=True):
         nonlocal post_scan_attempted
         complete = complete and author_scan_complete
@@ -5172,31 +5189,28 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None, 
                         items = merge_partial([*items, *retained])
                         is_supported = is_supported or bool(retained)
                     post_complete = getattr(post_result, "complete", True)
-                    if not post_complete and fetched_posts is not None:
-                        browser_retained = _filter_story_items(
-                            [it for it in fetched_posts if isinstance(it, dict) and _is_mobile_post_story(it)],
-                            sec_user_id, require_story_marker=True, require_author_match=True,
+                    if not post_complete:
+                        browser_retained = resolve_browser_post_fallback(
+                            allow_browser=bool(getattr(post_result, "empty_response", False))
                         )
-                        if browser_retained:
-                            items = merge_partial([*items, *browser_retained])
-                            is_supported = True
-                        if isinstance(pending, dict):
-                            pending.pop("post_cursor", None)
-                        post_complete = True
-                        post_source = ""
+                        if browser_retained is not None:
+                            if browser_retained:
+                                items = merge_partial([*items, *browser_retained])
+                                is_supported = True
+                            if isinstance(pending, dict):
+                                pending.pop("post_cursor", None)
+                            post_complete = True
+                            post_source = ""
                     complete = complete and post_complete
                     if not post_complete:
                         scan_reasons.append(getattr(post_result, "scan_reason", "") or "request_failed")
                     if post_source:
                         source = f"{source}; {post_source} (resumed post scan)"
-                except (LoginRequiredError, InterruptedError):
+                except (CaptchaDetectedError, LoginRequiredError, InterruptedError):
                     raise
                 except Exception as exc:
-                    if fetched_posts is not None:
-                        browser_retained = _filter_story_items(
-                            [it for it in fetched_posts if isinstance(it, dict) and _is_mobile_post_story(it)],
-                            sec_user_id, require_story_marker=True, require_author_match=True,
-                        )
+                    browser_retained = resolve_browser_post_fallback(allow_browser=False)
+                    if browser_retained is not None:
                         if browser_retained:
                             items = merge_partial([*items, *browser_retained])
                             is_supported = True
@@ -5213,10 +5227,16 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None, 
                 # Reset the validated author checkpoints only at the join.
                 for key in ("profile_scan_key", "active_story_ids", "profile_archive_complete", "author_scans"):
                     continuation.pop(key, None)
-        return StoryFetchResult(items, source, is_supported,
-                                complete=complete,
-                                unavailable_reason=unavailable_reason if not items else "",
-                                scan_reason="" if complete else _story_scan_reason(scan_reasons))
+        return StoryFetchResult(
+            items,
+            source,
+            is_supported,
+            complete=complete,
+            unavailable_reason=unavailable_reason if not items else "",
+            scan_reason="" if complete else _story_scan_reason(scan_reasons),
+            resolved_user_id=user_id if str(user_id or "").isdigit() else "",
+            identity_missing=not complete and "identity" in scan_reasons,
+        )
 
     # Query actual story sources before scanning the ordinary post feed.
     try:
@@ -5228,6 +5248,9 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None, 
             **({"scan_state": scan_state, "defer_completion_reset": True} if scan_state is not None else {}),
         )
         feed_items, feed_source = feed_result
+        resolved_uid = str(getattr(feed_result, "resolved_user_id", "") or "").strip()
+        if not str(user_id or "").isdigit() and resolved_uid.isdigit():
+            user_id = resolved_uid
         feed_complete = getattr(feed_result, "complete", True)
         feed_attempted = getattr(feed_result, "attempted", True)
         author_scan_complete = feed_complete or not feed_attempted
@@ -5394,14 +5417,15 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None, 
             # life/feed would (or did) report pack status.
 
     ring_active = False
-    try:
-        ring_active = profile_has_active_story(client, profile, sec_user_id)
-    except LoginRequiredError:
-        raise
-    except InterruptedError:
-        raise
-    except Exception:
-        ring_active = False
+    if not (author_empty_source and author_scan_complete) and "identity" not in scan_reasons:
+        try:
+            ring_active = profile_has_active_story(client, profile, sec_user_id)
+        except LoginRequiredError:
+            raise
+        except InterruptedError:
+            raise
+        except Exception:
+            ring_active = False
 
     # 5) Logged-in browser: click the avatar ring and harvest the viewer APIs.
     if ring_active:
@@ -5442,6 +5466,8 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None, 
     post_fallback_source = ""
     post_complete = False
     post_incomplete_source = ""
+    post_scan_reason = ""
+    post_empty_response = False
     try:
         post_scan_attempted = True
         post_result = fetch_stories_via_mobile_post_api(
@@ -5451,12 +5477,13 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None, 
         mobile_items, mobile_source = post_result
         post_attempted = getattr(post_result, "attempted", True)
         post_complete = getattr(post_result, "complete", True) or not post_attempted
+        post_empty_response = bool(getattr(post_result, "empty_response", False))
         if not post_attempted:
             unavailable_reason = unavailable_reason or getattr(post_result, "unavailable_reason", "")
             capability_source = capability_source or mobile_source
         elif not post_complete:
             post_incomplete_source = mobile_source
-            scan_reasons.append(getattr(post_result, "scan_reason", "") or "request_failed")
+            post_scan_reason = getattr(post_result, "scan_reason", "") or "request_failed"
         if mobile_items:
             post_fallback = _filter_story_items(
                 mobile_items, sec_user_id, require_story_marker=True,
@@ -5470,23 +5497,21 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None, 
     except Exception as exc:
         last_message = f"mobile_post_api: {exc}"
         post_incomplete_source = last_message
-        scan_reasons.append("request_failed")
+        post_scan_reason = "request_failed"
 
-    if not post_complete and not post_fallback and fetched_posts is not None:
-        browser_story_candidates = [
-            item for item in fetched_posts if isinstance(item, dict) and _is_mobile_post_story(item)
-        ]
-        if browser_story_candidates:
-            post_fallback = _filter_story_items(
-                browser_story_candidates, sec_user_id, require_story_marker=True,
-                require_author_match=True,
-            )
-            post_fallback_source = "browser /aweme/v1/web/aweme/post/"
-        if isinstance(scan_state, dict) and isinstance(scan_state.get("story_scan"), dict):
-            scan_state["story_scan"].pop("post_cursor", None)
-        post_complete = True
-        post_incomplete_source = ""
-        scan_reasons = [r for r in scan_reasons if r != "request_failed"]
+    if not post_complete and not post_fallback:
+        browser_retained = resolve_browser_post_fallback(allow_browser=post_empty_response)
+        if browser_retained is not None:
+            if browser_retained:
+                post_fallback = browser_retained
+                post_fallback_source = "browser /aweme/v1/web/aweme/post/"
+            if isinstance(scan_state, dict) and isinstance(scan_state.get("story_scan"), dict):
+                scan_state["story_scan"].pop("post_cursor", None)
+            post_complete = True
+            post_incomplete_source = ""
+            post_scan_reason = ""
+    if post_scan_reason:
+        scan_reasons.append(post_scan_reason)
 
     if post_fallback:
         logging.info(
@@ -5589,6 +5614,13 @@ def _download_profile(
     summary["user_id"] = identity.get("user_id", "")
     summary["resolved_name"] = identity.get("nickname", "")
     fetched_posts_for_stories = None
+
+    def _record_uid(candidate):
+        uid = str(candidate or "").strip()
+        if uid.isdigit() and not str(identity.get("user_id") or "").isdigit():
+            identity["user_id"] = uid
+            summary["user_id"] = uid
+            state["resolved_user_id"] = uid
     timeout = httpx.Timeout(30, connect=10, read=20, write=20, pool=20)
     with httpx.Client(timeout=timeout, follow_redirects=True, http2=True, proxy=proxy,
                       event_hooks={"request": [lambda request: check_cancelled()]}) as client:
@@ -5730,24 +5762,10 @@ def _download_profile(
                         raise
                 if isinstance(posts, list):
                     fetched_posts_for_stories = posts
-                    if not str(identity.get("user_id") or "").isdigit():
-                        _br_uid = str(_BROWSER_RESOLVED_UIDS.get(identity["sec_user_id"]) or "").strip()
-                        if _br_uid.isdigit():
-                            identity["user_id"] = _br_uid
-                            summary["user_id"] = _br_uid
-                            state["resolved_user_id"] = _br_uid
-                    if not str(identity.get("user_id") or "").isdigit():
-                        for _it in posts:
-                            _au = _it.get("author") if isinstance(_it, dict) else None
-                            if not isinstance(_au, dict):
-                                continue
-                            _uid = str(_au.get("uid") or "").strip()
-                            _sec = str(_au.get("sec_uid") or "").strip()
-                            if _uid.isdigit() and _sec in ("", identity["sec_user_id"]):
-                                identity["user_id"] = _uid
-                                summary["user_id"] = _uid
-                                state["resolved_user_id"] = _uid
-                                break
+                    _record_uid(
+                        _BROWSER_RESOLVED_UIDS.get(identity["sec_user_id"])
+                        or _author_uid_from_items(identity["sec_user_id"], posts)
+                    )
                 result = download_aweme_items(
                     client,
                     profile,
@@ -5772,12 +5790,7 @@ def _download_profile(
             except Exception as exc:
                 result = MediaResult(status="error", message=str(exc))
             summary["videos"] = result_to_dict(result)
-            if not str(identity.get("user_id") or "").isdigit():
-                _br_uid = str(_BROWSER_RESOLVED_UIDS.get(identity["sec_user_id"]) or "").strip()
-                if _br_uid.isdigit():
-                    identity["user_id"] = _br_uid
-                    summary["user_id"] = _br_uid
-                    state["resolved_user_id"] = _br_uid
+            _record_uid(_BROWSER_RESOLVED_UIDS.get(identity["sec_user_id"]))
         if stories:
             try:
                 report_progress(progress_callback, phase="checking_stories", media_kind="story")
@@ -5804,38 +5817,42 @@ def _download_profile(
                 if (
                     not str(identity.get("user_id") or "").isdigit()
                     and not getattr(story_fetch, "complete", True)
-                    and "numeric user_id unavailable" in str(story_source or "")
+                    and (
+                        getattr(story_fetch, "identity_missing", False)
+                        or getattr(story_fetch, "scan_reason", "") == "identity"
+                    )
                     and _profile_cookie_header(profile)
                     and _check_mobile_signer()
                 ):
-                    try:
-                        _br_uid = resolve_numeric_user_id_via_browser(profile, identity["sec_user_id"])
-                    except InterruptedError:
-                        raise
-                    except Exception as _uid_exc:
-                        logging.debug(
-                            "Browser numeric uid lookup failed for %s: %s",
-                            profile.get("name"), _uid_exc,
+                    _record_uid(_BROWSER_RESOLVED_UIDS.get(identity["sec_user_id"]))
+                    if not str(identity.get("user_id") or "").isdigit():
+                        try:
+                            _br_posts = fetch_posts_via_browser(
+                                profile, identity["sec_user_id"], limit=20
+                            )
+                            if isinstance(_br_posts, list):
+                                fetched_posts_for_stories = _br_posts
+                        except (CaptchaDetectedError, LoginRequiredError, InterruptedError):
+                            raise
+                        except Exception as _uid_exc:
+                            logging.debug(
+                                "Browser numeric uid lookup failed for %s: %s",
+                                profile.get("name"), _uid_exc,
+                            )
+                        _record_uid(
+                            _BROWSER_RESOLVED_UIDS.get(identity["sec_user_id"])
+                            or _author_uid_from_items(
+                                identity["sec_user_id"], fetched_posts_for_stories
+                            )
                         )
-                        _br_uid = ""
-                    if str(_br_uid or "").isdigit():
-                        identity["user_id"] = str(_br_uid)
-                        summary["user_id"] = str(_br_uid)
-                        state["resolved_user_id"] = str(_br_uid)
+                    if str(identity.get("user_id") or "").isdigit():
                         story_fetch = _run_story_fetch()
                         story_items, story_source, story_supported = story_fetch
-                if not str(identity.get("user_id") or "").isdigit() and story_items:
-                    for _it in story_items:
-                        _au = _it.get("author") if isinstance(_it, dict) else None
-                        if not isinstance(_au, dict):
-                            continue
-                        _uid = str(_au.get("uid") or "").strip()
-                        _sec = str(_au.get("sec_uid") or "").strip()
-                        if _uid.isdigit() and _sec in ("", identity["sec_user_id"]):
-                            identity["user_id"] = _uid
-                            summary["user_id"] = _uid
-                            state["resolved_user_id"] = _uid
-                            break
+                _record_uid(
+                    getattr(story_fetch, "resolved_user_id", "")
+                    or _BROWSER_RESOLVED_UIDS.get(identity["sec_user_id"])
+                    or _author_uid_from_items(identity["sec_user_id"], story_items)
+                )
                 result = download_aweme_items(
                     client,
                     profile,
