@@ -4,13 +4,11 @@
 
 ## 本次更新
 
-- 修复作品与日常抓取大面积失败的问题（[#29](https://github.com/Ivan494/douyin-live-recorder/issues/29)）：
-  - 浏览器回退不再把所有登录 Cookie 强行标记为 `HttpOnly`，也不再向 Edge 覆盖写入过期的 `UIFID` / `UIFID_TEMP` / `bd_ticket_guard_*` / `s_v_web_id` 等前端风控 Cookie，避免抖音 `ArgusSecurityPlugin` 返回 HTTP 403；升级后会自动清理旧版残留的 `HttpOnly` 污染 Cookie，无需手动清空浏览器配置。
-  - 改进 Edge 浏览器抓取的网络监听：忽略 CORS 预检、HTTP 403 与无 `aweme_list` 的空状态响应，正确等待完整作品列表返回，遇 Argus 403 时自动清理临时风控 Cookie 后重试，并顺带提取作者数字 `uid`。
-  - 在各主页状态文件 `douyin_media_state.json` 中缓存已解析的 `resolved_user_id`，并在仅启用日常下载且移动端/网页 HTTP 均无法取得数字 `uid` 时通过 Edge 浏览器补查 `uid`，恢复 `/aweme/v1/story/profile/list/` 与 `/aweme/v1/story/feed/` 日常接口调用。
-  - 当移动端 `/aweme/v1/aweme/post/` 返回 HTTP 200 空响应体时不再抛出原始 JSON 解析报错；日常扫描可直接复用浏览器已获取的作品列表完成兜底检查，避免误报“日常接口请求失败”。
-  - 补充视频回退 `video_id` 解析与新的抖音视频 CDN 域名白名单（`v5-dy-ov-experiment.zjcdn.com`）。
-- 增强直播录制封装容错：自动忽略末尾无视频帧的极小切片与零时长残片，并在单段 FLV 发生流时钟重置时自动按时钟段拆分、拼接并严格校验总时长，避免异常触发 FFmpeg 封装失败。
+- 修复仅开启日常下载（未开启作品下载）在主页无活跃日常时的误报与多余浏览器启动（[#29](https://github.com/Ivan494/douyin-live-recorder/issues/29)）：
+  - 当移动端 `/aweme/v1/aweme/post/` 返回 HTTP 200 空响应体且未预先抓取作品列表时，日常扫描直接回退到 Edge 浏览器抓取近期作品完成保留日常检查，不再误报“日常接口请求失败”，可正确识别无活跃日常或下载保留日常。
+  - 当移动端作者日常接口（`/aweme/v1/story/profile/list/` 与 `/aweme/v1/story/feed/`）已完整确认无日常或缺少数字 `uid` 时，跳过冗余的网页日常环检测与浏览器点击流程，避免多余的 Edge 启动。
+  - 仅开启日常下载遇到数字 `uid` 无法通过 HTTP 解析时，改为单次 Edge 浏览器抓取同时取得数字 `uid` 与近期作品列表，并将解析结果持久化至 `douyin_media_state.json` 的 `resolved_user_id`，避免重复请求用户信息接口或二次启动浏览器。
+- 包含 `v1.2.18` 的全部修复：Edge 浏览器 `HttpOnly`/前端风控 Cookie 污染自愈、Argus 403 重试、新增视频 CDN 白名单（`v5-dy-ov-experiment.zjcdn.com`）以及 FLV 录制残片忽略与流时钟重置拆分封装。
 
 发布构建使用经 SHA-256 校验的 FFmpeg 8.1.2。包内附有 `release-manifest.json`，本页附有 `SHA256SUMS.txt`。
 
