@@ -46,7 +46,7 @@ _MEDIA_FETCH_EXACT = frozenset(
 
 # Observed HTTPS destinations returned by Douyin's media/play endpoints.
 # Keep these exceptions specific to media downloads and to the verified hosts.
-_MEDIA_CDN_EXACT = frozenset({"v5-hl-mly-ov.zjcdn.com", "v3-dy-o.zjcdn.com"})
+_MEDIA_CDN_EXACT = frozenset({"v5-hl-mly-ov.zjcdn.com", "v3-dy-o.zjcdn.com", "v5-dy-ov-experiment.zjcdn.com"})
 
 # Media access is broader than session access. Only Douyin's authenticated
 # API/play hosts may receive the saved login Cookie, never external CDNs.

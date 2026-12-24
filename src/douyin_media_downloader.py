@@ -1,6 +1,7 @@
 import argparse
 import base64
 import ctypes
+import inspect
 import json
 import logging
 import os
@@ -443,6 +444,11 @@ def fetch_stories_via_mobile_post_api(client, sec_user_id, cookie_header="", *, 
                 device_id,
                 install_id,
             )
+            if not response.content:
+                if pages_fetched == 0:
+                    return MobileStoryFeedResult(None, "mobile_post_api: empty response body", complete=False)
+                partial_message = "empty response body"
+                break
             data = response.json()
             if not isinstance(data, dict):
                 partial_message = "invalid response"
@@ -1392,7 +1398,16 @@ def fetch_posts_via_mobile_api(client, sec_user_id, limit=0, cookie_header=""):
             device_id,
             install_id,
         )
-        data = response.json()
+        if not response.content:
+            if pages_fetched == 0:
+                raise EmptyApiResponseError("mobile_post_api: empty response body")
+            break
+        try:
+            data = response.json()
+        except ValueError as exc:
+            if pages_fetched == 0:
+                raise EmptyApiResponseError(f"mobile_post_api: non-JSON response ({exc})") from exc
+            break
         _raise_mobile_login_required(data)
         if not isinstance(data, dict) or data.get("status_code") != 0:
             if pages_fetched == 0:
@@ -2128,17 +2143,108 @@ def _reset_media_fetch_browser_inner(port):
     _cancel_wait(1)
 
 
+_BROWSER_RESOLVED_UIDS: dict[str, str] = {}
+
+# Auth cookies that are genuinely HttpOnly on Douyin.
+_CDP_HTTPONLY_COOKIES = frozenset({
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "sid_guard",
+    "uid_tt",
+    "uid_tt_ss",
+    "odin_tt",
+    "ttwid",
+    "passport_assist_user",
+})
+
+# Browser-managed anti-bot / Argus / ticket-guard cookies that Douyin's JS reads
+# and rotates via document.cookie. Overwriting them with stale saved values or
+# marking them HttpOnly causes ArgusSecurityPlugin HTTP 403 rejections.
+_CDP_EPHEMERAL_SECURITY_COOKIES = frozenset({
+    "uifid",
+    "uifid_temp",
+    "__ac_nonce",
+    "__ac_signature",
+    "bd_ticket_guard_client_data",
+    "bd_ticket_guard_client_web_domain",
+    "bd_ticket_guard_server_data",
+    "bd_ticket_guard_web_domain",
+    "bd_ticket_guard_consumer_version",
+    "bd_ticket_guard_core_version",
+    "bd_ticket_guard_regenerate_keys_time",
+    "bd_ticket_guide_tool",
+    "x-web-secsdk-uid",
+    "s_v_web_id",
+    "mstoken",
+    "verifyfp",
+    "fp",
+    "__security_mc_1_s_sdk_cert_key",
+    "__security_mc_1_s_sdk_crypt_sdk",
+    "__security_mc_1_s_sdk_sign_data_key_web_protect",
+})
+
+
+def _cdp_clear_ephemeral_security_cookies(session, *, httponly_only=False):
+    """Remove stale or previously HttpOnly-poisoned JS-managed security cookies."""
+    cleared = 0
+    try:
+        result = session.call("Network.getAllCookies", {}, timeout=5)
+    except InterruptedError:
+        raise
+    except Exception:
+        return 0
+    for cookie in result.get("cookies") or []:
+        name = str(cookie.get("name") or "")
+        domain = str(cookie.get("domain") or "")
+        low_name = name.lower()
+        low_domain = domain.lower().lstrip(".")
+        if not name or not (
+            low_domain == "douyin.com"
+            or low_domain.endswith(".douyin.com")
+            or low_domain == "iesdouyin.com"
+            or low_domain.endswith(".iesdouyin.com")
+        ):
+            continue
+        is_ephemeral = low_name in _CDP_EPHEMERAL_SECURITY_COOKIES
+        is_js_cookie = is_ephemeral or low_name in {"passport_csrf_token", "passport_csrf_token_default"}
+        if httponly_only:
+            if not (cookie.get("httpOnly") and is_js_cookie):
+                continue
+        elif not is_ephemeral:
+            continue
+        try:
+            session.call(
+                "Network.deleteCookies",
+                {"name": name, "domain": domain, "path": str(cookie.get("path") or "/")},
+                timeout=5,
+            )
+            cleared += 1
+        except InterruptedError:
+            raise
+        except Exception:
+            continue
+    return cleared
+
+
 def _cdp_apply_session_cookies(session, cookie_header):
-    """Apply session cookies to the browser via CDP.
+    """Apply session cookies to the browser via CDP without poisoning Argus JS cookies.
 
     FIX-2.1: Set cookies on multiple relevant domains so that requests to
     iesdouyin.com and other ByteDance subdomains also carry auth tokens.
     """
+    # Self-heal persistent Edge profiles that older versions poisoned with
+    # HttpOnly=True on UIFID / bd_ticket_guard / s_v_web_id.
+    _cdp_clear_ephemeral_security_cookies(session, httponly_only=True)
     pairs = _parse_cookie_header_pairs(cookie_header)
     applied = 0
     # Apply to both .douyin.com and .iesdouyin.com for full coverage.
     domains = (".douyin.com", ".iesdouyin.com")
     for name, value in pairs:
+        low_name = name.lower()
+        if low_name in _CDP_EPHEMERAL_SECURITY_COOKIES:
+            continue
+        is_httponly = low_name in _CDP_HTTPONLY_COOKIES
         for domain in domains:
             try:
                 session.call(
@@ -2149,7 +2255,7 @@ def _cdp_apply_session_cookies(session, cookie_header):
                         "domain": domain,
                         "path": "/",
                         "secure": True,
-                        "httpOnly": True,
+                        "httpOnly": is_httponly,
                     },
                     timeout=5,
                 )
@@ -2161,7 +2267,38 @@ def _cdp_apply_session_cookies(session, cookie_header):
     return applied
 
 
-def _cdp_collect_post_payloads(session, sec_user_id, *, timeout=25):
+def _is_valid_browser_post_payload(data):
+    """Accept real /aweme/post/ JSON bodies and reject empty 17-byte status stubs."""
+    if not isinstance(data, dict):
+        return False
+    if data.get("aweme_list") is not None:
+        return True
+    if response_has_login_tip(data):
+        return True
+    return bool(normalize_items(data))
+
+
+def _record_browser_profile_uid(data, sec_user_id, captured_meta=None):
+    """Extract and cache the author's numeric uid from a web profile/other response."""
+    if not isinstance(data, dict):
+        return ""
+    user = data.get("user")
+    if not isinstance(user, dict):
+        return ""
+    uid = str(user.get("uid") or "").strip()
+    user_sec = str(user.get("sec_uid") or "").strip()
+    if not uid.isdigit():
+        return ""
+    if sec_user_id and user_sec and user_sec != sec_user_id:
+        return ""
+    if sec_user_id:
+        _BROWSER_RESOLVED_UIDS[sec_user_id] = uid
+    if isinstance(captured_meta, dict):
+        captured_meta["user_id"] = uid
+    return uid
+
+
+def _cdp_collect_post_payloads(session, sec_user_id, *, timeout=25, captured_meta=None):
     """Return list of decoded JSON bodies for aweme/post responses."""
 
     def is_post_url(url):
@@ -2173,104 +2310,129 @@ def _cdp_collect_post_payloads(session, sec_user_id, *, timeout=25):
             return urllib.parse.quote(sec_user_id, safe="") in text or sec_user_id in text
         return True
 
-    request_ids = []
+    def is_profile_url(url):
+        text = str(url or "")
+        if "/aweme/v1/web/user/profile/other" not in text:
+            return False
+        if sec_user_id and "sec_user_id=" in text:
+            return urllib.parse.quote(sec_user_id, safe="") in text or sec_user_id in text
+        return True
+
+    post_request_ids = []
+    profile_request_ids = []
     bodies = []
-    seen_ids = set()
-    harvested_ids = set()  # FIX-5.2: Track harvested request IDs for O(1) lookup
+    seen_post_ids = set()
+    seen_profile_ids = set()
+    harvested_ids = set()
+
+    def fetch_json_body(request_id):
+        try:
+            result = session.call(
+                "Network.getResponseBody",
+                {"requestId": request_id},
+                timeout=10,
+            )
+        except InterruptedError:
+            raise
+        except Exception:
+            return None
+        raw = result.get("body") or ""
+        if result.get("base64Encoded"):
+            try:
+                raw = base64.b64decode(raw).decode("utf-8", errors="replace")
+            except InterruptedError:
+                raise
+            except Exception:
+                return None
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
 
     def harvest(events):
         for event in events:
             method = event.get("method")
             params = event.get("params") or {}
             if method == "Network.responseReceived":
+                if params.get("type") == "Preflight":
+                    continue
                 response = params.get("response") or {}
                 url = response.get("url") or ""
+                status = response.get("status")
                 request_id = params.get("requestId")
-                if request_id and is_post_url(url) and request_id not in seen_ids:
-                    request_ids.append(request_id)
-                    seen_ids.add(request_id)
+                if not request_id:
+                    continue
+                if is_post_url(url):
+                    if status == 403 and isinstance(captured_meta, dict):
+                        captured_meta["argus_blocked"] = True
+                    elif status == 200 and request_id not in seen_post_ids:
+                        post_request_ids.append(request_id)
+                        seen_post_ids.add(request_id)
+                elif is_profile_url(url) and status == 200 and request_id not in seen_profile_ids:
+                    profile_request_ids.append(request_id)
+                    seen_profile_ids.add(request_id)
             elif method == "Network.loadingFinished":
                 request_id = params.get("requestId")
-                if request_id in seen_ids and request_id not in harvested_ids:
-                    try:
-                        result = session.call(
-                            "Network.getResponseBody",
-                            {"requestId": request_id},
-                            timeout=10,
-                        )
-                    except InterruptedError:
-                        raise
-                    except Exception:
-                        continue
-                    raw = result.get("body") or ""
-                    if result.get("base64Encoded"):
-                        try:
-                            raw = base64.b64decode(raw).decode("utf-8", errors="replace")
-                        except InterruptedError:
-                            raise
-                        except Exception:
-                            continue
-                    if not raw:
-                        continue
-                    try:
-                        data = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if isinstance(data, dict):
-                        data = dict(data)
-                        data["_request_id"] = request_id
-                        bodies.append(data)
-                        harvested_ids.add(request_id)
+                if request_id in seen_post_ids and request_id not in harvested_ids:
+                    data = fetch_json_body(request_id)
+                    harvested_ids.add(request_id)
+                    if _is_valid_browser_post_payload(data):
+                        item = dict(data)
+                        item["_request_id"] = request_id
+                        bodies.append(item)
+                elif request_id in seen_profile_ids and request_id not in harvested_ids:
+                    data = fetch_json_body(request_id)
+                    harvested_ids.add(request_id)
+                    if data is not None:
+                        _record_browser_profile_uid(data, sec_user_id, captured_meta)
 
-    events = session.wait_for_events(
-        lambda collected: any(
-            (e.get("method") == "Network.responseReceived")
-            and is_post_url(((e.get("params") or {}).get("response") or {}).get("url"))
-            for e in collected
-        ),
-        timeout=timeout,
-    )
-    harvest(events)
-    # Give loadingFinished a moment for each captured response.
-    if request_ids:
-        more = session.wait_for_events(
-            lambda collected: len(bodies) >= len(request_ids),
-            timeout=8,
+    deadline = time.time() + timeout
+    grace_deadline = None
+    harvest(session.drain_events())
+    if bodies:
+        grace_deadline = min(deadline, time.time() + 1.0)
+    while True:
+        now = time.time()
+        effective_deadline = grace_deadline if grace_deadline is not None else deadline
+        if now >= effective_deadline:
+            break
+        wait_slice = min(0.75, max(0.05, effective_deadline - now))
+        events = session.wait_for_events(
+            lambda collected: any(
+                e.get("method") in ("Network.loadingFinished", "Network.responseReceived")
+                for e in collected
+            ),
+            timeout=wait_slice,
         )
-        harvest(more)
-        # Explicitly pull any remaining bodies.
-        for request_id in request_ids:
-            # FIX-AUDIT-7: Use O(1) set lookup instead of O(n) linear scan
-            if request_id in harvested_ids:
-                continue
-            try:
-                result = session.call(
-                    "Network.getResponseBody",
-                    {"requestId": request_id},
-                    timeout=10,
-                )
-            except InterruptedError:
-                raise
-            except Exception:
-                continue
-            raw = result.get("body") or ""
-            if result.get("base64Encoded"):
-                try:
-                    raw = base64.b64decode(raw).decode("utf-8", errors="replace")
-                except InterruptedError:
-                    raise
-                except Exception:
-                    continue
-            if not raw:
-                continue
-            try:
-                data = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(data, dict):
-                data = dict(data)
-                data["_request_id"] = request_id
-                bodies.append(data)
+        harvest(events)
+        if bodies and grace_deadline is None:
+            grace_deadline = min(deadline, time.time() + 1.0)
+        # Pull any responses that finished before we saw loadingFinished or had
+        # their body buffered already once all pending post requests are done.
+        if bodies and all(req_id in harvested_ids for req_id in post_request_ids):
+            if all(req_id in harvested_ids for req_id in profile_request_ids):
+                break
+
+    # Explicitly pull any remaining finished bodies.
+    for request_id in post_request_ids:
+        if request_id in harvested_ids:
+            continue
+        data = fetch_json_body(request_id)
+        harvested_ids.add(request_id)
+        if _is_valid_browser_post_payload(data):
+            item = dict(data)
+            item["_request_id"] = request_id
+            bodies.append(item)
+    for request_id in profile_request_ids:
+        if request_id in harvested_ids:
+            continue
+        data = fetch_json_body(request_id)
+        harvested_ids.add(request_id)
+        if data is not None:
+            _record_browser_profile_uid(data, sec_user_id, captured_meta)
     return bodies
 
 
@@ -2589,7 +2751,8 @@ def _fetch_posts_from_browser(profile, sec_user_id, limit, progress_callback, cd
                 )
 
         # First post page usually fires shortly after SPA boot.
-        payloads = _cdp_collect_post_payloads(session, sec_user_id, timeout=18)  # OPT-B: reduced from 28s
+        captured_meta = {}
+        payloads = _cdp_collect_post_payloads(session, sec_user_id, timeout=18, captured_meta=captured_meta)  # OPT-B: reduced from 28s
         if not payloads:
             # Check captcha again - it may appear after the initial page load.
             captcha_reason = _detect_browser_captcha(session)
@@ -2600,9 +2763,12 @@ def _fetch_posts_from_browser(profile, sec_user_id, limit, progress_callback, cd
                     f"Douyin showed a captcha instead of profile data ({captcha_reason}). "
                     "The fetch browser was restarted with a clean session."
                 )
+            if captured_meta.get("argus_blocked"):
+                logging.info("ArgusSecurityPlugin rejected /aweme/post/ in browser; clearing ephemeral security cookies before reload.")
+                _cdp_clear_ephemeral_security_cookies(session, httponly_only=False)
             # Retry once: hard reload after cookies settle.
             session.call("Page.reload", {"ignoreCache": True}, timeout=20)
-            payloads = _cdp_collect_post_payloads(session, sec_user_id, timeout=15)  # OPT-C: reduced from 25s
+            payloads = _cdp_collect_post_payloads(session, sec_user_id, timeout=15, captured_meta=captured_meta)  # OPT-C: reduced from 25s
         if not payloads:
             # Final captcha check before giving up.
             captcha_reason = _detect_browser_captcha(session)
@@ -2715,6 +2881,16 @@ def _fetch_posts_from_browser(profile, sec_user_id, limit, progress_callback, cd
                 break
     if items:
         _record_media_browser_success(cdp_url)
+        if sec_user_id not in _BROWSER_RESOLVED_UIDS:
+            for item in items:
+                author = item.get("author") if isinstance(item, dict) else None
+                if not isinstance(author, dict):
+                    continue
+                author_uid = str(author.get("uid") or "").strip()
+                author_sec = str(author.get("sec_uid") or "").strip()
+                if author_uid.isdigit() and author_sec in ("", sec_user_id):
+                    _BROWSER_RESOLVED_UIDS[sec_user_id] = author_uid
+                    break
 
     # OPT-3: Clear the page so the next profile starts from a neutral state.
     # This reduces cross-profile fingerprinting and stale-captcha carry-over.
@@ -2726,6 +2902,67 @@ def _fetch_posts_from_browser(profile, sec_user_id, limit, progress_callback, cd
         pass
 
     return items
+
+
+def resolve_numeric_user_id_via_browser(profile, sec_user_id, cdp_url=None):
+    """Resolve numeric uid by loading the profile page in the on-demand Edge browser."""
+    cached = str(_BROWSER_RESOLVED_UIDS.get(sec_user_id) or "").strip()
+    if cached.isdigit():
+        return cached
+    with media_fetch_browser(cdp_url) as browser_url:
+        return _resolve_numeric_user_id_from_browser(profile, sec_user_id, browser_url)
+
+
+def _resolve_numeric_user_id_from_browser(profile, sec_user_id, cdp_url):
+    page = _cdp_pick_page(cdp_url, prefer_douyin=False)
+    if not page:
+        try:
+            with httpx.Client(trust_env=False) as client:
+                client.put(cdp_url.rstrip("/") + "/json/new?about:blank", timeout=5)
+        except InterruptedError:
+            raise
+        except Exception:
+            pass
+        _cancel_wait(0.4)
+        page = _cdp_pick_page(cdp_url, prefer_douyin=False)
+    if not page:
+        return ""
+    captured_meta = {}
+    profile_url = f"https://www.douyin.com/user/{sec_user_id}"
+    with CdpSession(page["webSocketDebuggerUrl"], timeout=35) as session:
+        session.call("Network.enable", {"maxResourceBufferSize": 20 * 1024 * 1024})
+        session.call("Page.enable", {})
+        cookie_header = (profile.get("cookies") or "").strip() or _mobile_cookie_header()
+        if cookie_header:
+            _cdp_apply_session_cookies(session, cookie_header)
+        session.call("Page.navigate", {"url": profile_url}, timeout=30)
+        payloads = _cdp_collect_post_payloads(
+            session, sec_user_id, timeout=14, captured_meta=captured_meta
+        )
+        uid = str(captured_meta.get("user_id") or "").strip()
+        if not uid.isdigit():
+            for payload in payloads:
+                for item in normalize_items(payload):
+                    author = item.get("author") if isinstance(item, dict) else None
+                    if not isinstance(author, dict):
+                        continue
+                    candidate = str(author.get("uid") or "").strip()
+                    author_sec = str(author.get("sec_uid") or "").strip()
+                    if candidate.isdigit() and author_sec in ("", sec_user_id):
+                        uid = candidate
+                        break
+                if uid.isdigit():
+                    break
+        try:
+            session.call("Page.navigate", {"url": "about:blank"}, timeout=5)
+        except InterruptedError:
+            raise
+        except Exception:
+            pass
+    if uid.isdigit():
+        _BROWSER_RESOLVED_UIDS[sec_user_id] = uid
+        return uid
+    return ""
 
 
 def import_chrome_session(cdp_url=DEFAULT_CHROME_CDP):
@@ -3476,6 +3713,19 @@ def _truncate_utf16(value, budget):
     return value[:end]
 
 
+def _truncate_utf8(value, max_bytes):
+    """POSIX filesystems (ext4/XFS) limit filename components to 255 UTF-8 bytes."""
+    used = 0
+    end = 0
+    for char in value:
+        size = len(char.encode("utf-8"))
+        if used + size > max_bytes:
+            break
+        used += size
+        end += 1
+    return value[:end]
+
+
 def _media_name_tail(aweme, suffix):
     """Reserve the real payload suffix and both download/metadata temp names."""
     if suffix:
@@ -3554,6 +3804,10 @@ def aweme_filename(aweme, suffix=".mp4", base_dir=None, include_id=True, keep_fu
     else:
         budget = min(80, component_budget)
     desc = _truncate_utf16(desc, max(budget, 1)).rstrip("_ .") or "_"
+    if os.name != "nt":
+        utf8_budget = _MAX_NAME_COMPONENT - len(prefix.encode("utf-8")) - _media_name_tail(aweme, suffix)
+        if len(desc.encode("utf-8")) > max(utf8_budget, 1):
+            desc = _truncate_utf8(desc, max(utf8_budget, 1)).rstrip("_ .") or "_"
     return f"{prefix}{desc}{suffix}"
 
 
@@ -3912,6 +4166,9 @@ def resolve_numeric_user_id(client, profile, sec_user_id):
         raise
     except Exception:
         pass
+    cached_uid = str(_BROWSER_RESOLVED_UIDS.get(sec_user_id) or "").strip()
+    if cached_uid.isdigit():
+        return cached_uid
     return ""
 
 
@@ -4184,10 +4441,18 @@ def _extract_video_id(aweme):
                 m = _re.search(r"video_id=([a-zA-Z0-9]+)", url)
                 if m:
                     return m.group(1)
-    # Try uri field directly
-    uri = video.get("vid") or video.get("uri") or ""
-    if uri and _re.match(r"^v[0-9a-f]{4}", uri):
-        return uri
+    # Try uri field directly on video or nested play_addr / bit_rate entries
+    uri_candidates = [video.get("vid") or "", video.get("uri") or ""]
+    for key in ("play_addr", "play_addr_h264", "play_addr_265", "download_addr"):
+        addr = video.get(key)
+        if isinstance(addr, dict):
+            uri_candidates.append(addr.get("uri") or "")
+    for entry in video.get("bit_rate") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("play_addr"), dict):
+            uri_candidates.append(entry["play_addr"].get("uri") or "")
+    for uri in uri_candidates:
+        if isinstance(uri, str) and _re.match(r"^v[0-9a-f]{4}", uri):
+            return uri
     return None
 
 
@@ -4319,6 +4584,13 @@ def download_aweme_items(
         # Image works (notably aweme_type 68) expose their BGM through
         # video.play_addr. Live Photo motion is in each image's own video.
         video_urls = [] if image_urls or image_motion_urls else collect_video_urls(aweme)
+        if not video_urls and not image_urls and not image_motion_urls:
+            _fallback_vid = _extract_video_id(aweme)
+            if _fallback_vid:
+                video_urls = [
+                    f"https://aweme.snssdk.com/aweme/v1/play/?video_id={_fallback_vid}&ratio=1080p&line=0",
+                    f"https://api.amemv.com/aweme/v1/play/?video_id={_fallback_vid}&line=0",
+                ]
         local_media = Path(str(aweme.get("_local_media_path") or ""))
         if not video_urls and not image_urls and not image_motion_urls and not _saved_file_exists(local_media):
             result.failed += 1
@@ -4848,7 +5120,7 @@ def fetch_stories_via_emulator(sec_user_id, user_id=""):
     return [aweme], "emulator://story25"
 
 
-def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None):
+def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None, fetched_posts=None):
     last_message = ""
     supported = False
     supported_message = ""
@@ -4900,6 +5172,18 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None):
                         items = merge_partial([*items, *retained])
                         is_supported = is_supported or bool(retained)
                     post_complete = getattr(post_result, "complete", True)
+                    if not post_complete and fetched_posts is not None:
+                        browser_retained = _filter_story_items(
+                            [it for it in fetched_posts if isinstance(it, dict) and _is_mobile_post_story(it)],
+                            sec_user_id, require_story_marker=True, require_author_match=True,
+                        )
+                        if browser_retained:
+                            items = merge_partial([*items, *browser_retained])
+                            is_supported = True
+                        if isinstance(pending, dict):
+                            pending.pop("post_cursor", None)
+                        post_complete = True
+                        post_source = ""
                     complete = complete and post_complete
                     if not post_complete:
                         scan_reasons.append(getattr(post_result, "scan_reason", "") or "request_failed")
@@ -4908,9 +5192,20 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None):
                 except (LoginRequiredError, InterruptedError):
                     raise
                 except Exception as exc:
-                    complete = False
-                    scan_reasons.append("request_failed")
-                    source = f"{source}; pending post scan failed ({type(exc).__name__})"
+                    if fetched_posts is not None:
+                        browser_retained = _filter_story_items(
+                            [it for it in fetched_posts if isinstance(it, dict) and _is_mobile_post_story(it)],
+                            sec_user_id, require_story_marker=True, require_author_match=True,
+                        )
+                        if browser_retained:
+                            items = merge_partial([*items, *browser_retained])
+                            is_supported = True
+                        if isinstance(pending, dict):
+                            pending.pop("post_cursor", None)
+                    else:
+                        complete = False
+                        scan_reasons.append("request_failed")
+                        source = f"{source}; pending post scan failed ({type(exc).__name__})"
         if complete and isinstance(scan_state, dict):
             continuation = scan_state.get("story_scan")
             if isinstance(continuation, dict):
@@ -5177,6 +5472,22 @@ def fetch_stories(client, profile, sec_user_id, user_id="", *, scan_state=None):
         post_incomplete_source = last_message
         scan_reasons.append("request_failed")
 
+    if not post_complete and not post_fallback and fetched_posts is not None:
+        browser_story_candidates = [
+            item for item in fetched_posts if isinstance(item, dict) and _is_mobile_post_story(item)
+        ]
+        if browser_story_candidates:
+            post_fallback = _filter_story_items(
+                browser_story_candidates, sec_user_id, require_story_marker=True,
+                require_author_match=True,
+            )
+            post_fallback_source = "browser /aweme/v1/web/aweme/post/"
+        if isinstance(scan_state, dict) and isinstance(scan_state.get("story_scan"), dict):
+            scan_state["story_scan"].pop("post_cursor", None)
+        post_complete = True
+        post_incomplete_source = ""
+        scan_reasons = [r for r in scan_reasons if r != "request_failed"]
+
     if post_fallback:
         logging.info(
             "story fallback: serving %d post-feed candidate(s) after all real endpoints failed",
@@ -5256,6 +5567,8 @@ def _download_profile(
     _quick_sec = (
         extract_sec_uid_from_url(profile.get("original_profile_url", ""))
         or extract_sec_uid_from_url(profile.get("url", ""))
+        or str(state.get("resolved_sec_user_id") or "").strip()
+        or str((state.get("last_summary") or {}).get("sec_user_id") or "").strip()
     )
     if _quick_sec:
         identity = {"sec_user_id": _quick_sec, "user_id": "", "nickname": profile.get("name") or ""}
@@ -5265,9 +5578,17 @@ def _download_profile(
             import asyncio
 
             identity = asyncio.run(resolve_profile_identity(profile))
+    if not str(identity.get("user_id") or "").isdigit():
+        cached_uid = (
+            str(state.get("resolved_user_id") or "").strip()
+            or str((state.get("last_summary") or {}).get("user_id") or "").strip()
+        )
+        if cached_uid.isdigit():
+            identity["user_id"] = cached_uid
     summary["sec_user_id"] = identity["sec_user_id"]
     summary["user_id"] = identity.get("user_id", "")
     summary["resolved_name"] = identity.get("nickname", "")
+    fetched_posts_for_stories = None
     timeout = httpx.Timeout(30, connect=10, read=20, write=20, pool=20)
     with httpx.Client(timeout=timeout, follow_redirects=True, http2=True, proxy=proxy,
                       event_hooks={"request": [lambda request: check_cancelled()]}) as client:
@@ -5285,6 +5606,7 @@ def _download_profile(
                 # anonymous web/browser paths when no session exists or mobile
                 # does not return items.
                 posts = None
+                _browser_failure = None
                 _fp_uid = identity["sec_user_id"]
                 _app_cookie = _profile_cookie_header(profile)
                 if _app_cookie:
@@ -5372,11 +5694,10 @@ def _download_profile(
                             limit=limit,
                             progress_callback=progress_callback,
                         )
-                    except LoginRequiredError:
-                        raise
-                    except InterruptedError:
+                    except (CaptchaDetectedError, LoginRequiredError, InterruptedError):
                         raise
                     except (EmptyApiResponseError, Exception) as _browser_exc:
+                        _browser_failure = _browser_exc
                         logging.debug(
                             "Browser fallback failed for %s (%s); trying mobile API.",
                             profile.get("name"), type(_browser_exc).__name__,
@@ -5404,7 +5725,29 @@ def _download_profile(
                             "Mobile API fallback also failed for %s: %s",
                             profile.get("name"), _mob_exc,
                         )
+                        if _browser_failure is not None:
+                            raise _browser_failure from _mob_exc
                         raise
+                if isinstance(posts, list):
+                    fetched_posts_for_stories = posts
+                    if not str(identity.get("user_id") or "").isdigit():
+                        _br_uid = str(_BROWSER_RESOLVED_UIDS.get(identity["sec_user_id"]) or "").strip()
+                        if _br_uid.isdigit():
+                            identity["user_id"] = _br_uid
+                            summary["user_id"] = _br_uid
+                            state["resolved_user_id"] = _br_uid
+                    if not str(identity.get("user_id") or "").isdigit():
+                        for _it in posts:
+                            _au = _it.get("author") if isinstance(_it, dict) else None
+                            if not isinstance(_au, dict):
+                                continue
+                            _uid = str(_au.get("uid") or "").strip()
+                            _sec = str(_au.get("sec_uid") or "").strip()
+                            if _uid.isdigit() and _sec in ("", identity["sec_user_id"]):
+                                identity["user_id"] = _uid
+                                summary["user_id"] = _uid
+                                state["resolved_user_id"] = _uid
+                                break
                 result = download_aweme_items(
                     client,
                     profile,
@@ -5429,17 +5772,70 @@ def _download_profile(
             except Exception as exc:
                 result = MediaResult(status="error", message=str(exc))
             summary["videos"] = result_to_dict(result)
+            if not str(identity.get("user_id") or "").isdigit():
+                _br_uid = str(_BROWSER_RESOLVED_UIDS.get(identity["sec_user_id"]) or "").strip()
+                if _br_uid.isdigit():
+                    identity["user_id"] = _br_uid
+                    summary["user_id"] = _br_uid
+                    state["resolved_user_id"] = _br_uid
         if stories:
             try:
                 report_progress(progress_callback, phase="checking_stories", media_kind="story")
-                story_fetch = fetch_stories(
-                    client,
-                    profile,
-                    identity["sec_user_id"],
-                    user_id=identity.get("user_id") or "",
-                    scan_state=state,
-                )
+                def _run_story_fetch():
+                    _story_kwargs = {
+                        "user_id": identity.get("user_id") or "",
+                        "scan_state": state,
+                    }
+                    if fetched_posts_for_stories is not None:
+                        try:
+                            if "fetched_posts" in inspect.signature(fetch_stories).parameters:
+                                _story_kwargs["fetched_posts"] = fetched_posts_for_stories
+                        except (TypeError, ValueError):
+                            pass
+                    return fetch_stories(
+                        client,
+                        profile,
+                        identity["sec_user_id"],
+                        **_story_kwargs,
+                    )
+
+                story_fetch = _run_story_fetch()
                 story_items, story_source, story_supported = story_fetch
+                if (
+                    not str(identity.get("user_id") or "").isdigit()
+                    and not getattr(story_fetch, "complete", True)
+                    and "numeric user_id unavailable" in str(story_source or "")
+                    and _profile_cookie_header(profile)
+                    and _check_mobile_signer()
+                ):
+                    try:
+                        _br_uid = resolve_numeric_user_id_via_browser(profile, identity["sec_user_id"])
+                    except InterruptedError:
+                        raise
+                    except Exception as _uid_exc:
+                        logging.debug(
+                            "Browser numeric uid lookup failed for %s: %s",
+                            profile.get("name"), _uid_exc,
+                        )
+                        _br_uid = ""
+                    if str(_br_uid or "").isdigit():
+                        identity["user_id"] = str(_br_uid)
+                        summary["user_id"] = str(_br_uid)
+                        state["resolved_user_id"] = str(_br_uid)
+                        story_fetch = _run_story_fetch()
+                        story_items, story_source, story_supported = story_fetch
+                if not str(identity.get("user_id") or "").isdigit() and story_items:
+                    for _it in story_items:
+                        _au = _it.get("author") if isinstance(_it, dict) else None
+                        if not isinstance(_au, dict):
+                            continue
+                        _uid = str(_au.get("uid") or "").strip()
+                        _sec = str(_au.get("sec_uid") or "").strip()
+                        if _uid.isdigit() and _sec in ("", identity["sec_user_id"]):
+                            identity["user_id"] = _uid
+                            summary["user_id"] = _uid
+                            state["resolved_user_id"] = _uid
+                            break
                 result = download_aweme_items(
                     client,
                     profile,

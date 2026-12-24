@@ -2062,6 +2062,18 @@ class MonitorEngine:
         return outputs
 
 
+    def _verify_recovered_duration(self, staged, expected, finalize_log):
+        """A recovered timeline must cover the capture spans tightly before publish."""
+        total = sum(self._validate_final_recording(path) for path in staged)
+        tolerance = max(2.0, expected * 0.001)
+        verdict = "PASS" if abs(total - expected) <= tolerance else "FAIL"
+        with finalize_log.open("a", encoding="utf-8") as log:
+            log.write(f"RECOVERY VERIFY {verdict}: output {total:.3f}s vs capture spans "
+                      f"{expected:.3f}s (tolerance {tolerance:.3f}s, {len(staged)} file(s))\n")
+        if verdict != "PASS":
+            raise RuntimeError(f"Recovered timeline {total:.3f}s differs from capture spans "
+                               f"{expected:.3f}s; raw capture must be preserved")
+
     def _finalize_recording_with_budget(self, recording, reason):
         final_output = Path(recording["final_output"])
         session_dir = Path(recording["session_dir"])
@@ -2100,7 +2112,9 @@ class MonitorEngine:
                 raise RuntimeError("No usable MKV parts")
             # Split any FLV capture whose H.264/HEVC sequence header changes
             # (PK / co-stream) so every piece carries one parameter set.
-            concat_inputs, manifest = prepare_recording_parts(usable_parts, session_dir / "parameter_sets")
+            recovery_notes = []
+            concat_inputs, manifest = prepare_recording_parts(
+                usable_parts, session_dir / "parameter_sets", recovery_notes, True)  # split_resets: verified below
             if len(concat_inputs) != len(usable_parts):
                 logging.info(
                     "Expanded %s capture file(s) into %s parameter-stable segment(s) for %s.",
@@ -2126,6 +2140,8 @@ class MonitorEngine:
                 return durations[path]
 
             with finalize_log.open("a", encoding="utf-8") as log_handle:
+                for note in recovery_notes:
+                    log_handle.write(f"RECOVERY {note}\n")
                 staged = finalize_prepared_recording(
                     resolve_ffmpeg_executable(self.store.settings["ffmpeg_path"]),
                     concat_inputs, concat_path, temporary_output, remux_dir, log_handle,
@@ -2135,6 +2151,9 @@ class MonitorEngine:
                     process_kwargs=hidden_subprocess_kwargs(),
                     before_normalize=lambda: self._check_finalize_normalization_space(recording, concat_inputs),
                 )
+            if recovery_notes:
+                self._verify_recovered_duration(
+                    staged, sum(duration_for(path) for path in usable_parts), finalize_log)
             if [self._recording_part_stamp(path) for path in parts] != stamps:
                 raise RuntimeError("MKV parts changed during finalization; raw parts preserved")
             final_output.parent.mkdir(parents=True, exist_ok=True)
